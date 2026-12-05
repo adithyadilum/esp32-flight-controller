@@ -73,7 +73,6 @@
 #define ESC_FREQUENCY 50   // 50Hz PWM frequency for ESCs
 
 // I2C addresses
-#define BME280_ADDRESS 0x76
 #define BH1750_ADDRESS 0x23
 #define ENS160_ADDRESS 0x53
 #define MPU6050_ADDRESS 0x68
@@ -261,6 +260,8 @@ struct PIDController
         iTermMin = outputMin + range * 0.25;
         iTermMax = outputMax - range * 0.25;
 
+        input = 0;
+        output = 0;
         lastInput = 0;
         lastFilteredInput = 0;
         filteredInput = 0;
@@ -307,9 +308,9 @@ struct PIDController
 
         // Integral term with advanced anti-windup
         // Only accumulate integral if output is not saturated OR error is helping to reduce saturation
-        bool shouldAccumulateIntegral = !wasOutputSaturated ||
-                                        (wasOutputSaturated && ((error > 0 && output <= outputMin) ||
-                                                                (error < 0 && output >= outputMax)));
+        const bool shouldAccumulateIntegral = !wasOutputSaturated ||
+                                             (error > 0 && output <= outputMin) ||
+                                             (error < 0 && output >= outputMax);
         if (shouldAccumulateIntegral && allowIntegral && ki != 0.0)
         {
             iTerm += ki * error * dt;
@@ -329,11 +330,7 @@ struct PIDController
         }
 
         // Derivative term with filtered input to reduce noise
-        double dInput = 0;
-        if (dt > 0)
-        {
-            dInput = (filteredInput - lastFilteredInput) / dt;
-        }
+        const double dInput = (filteredInput - lastFilteredInput) / dt;
         double dTerm = -kd * dInput; // Negative because we want to reduce rate of change (derivative-on-measurement)
 
         // Compute final output
@@ -371,22 +368,41 @@ struct PIDController
         if (allowIntegral && PID_ITERM_LEAK > 0.0f)
         {
             iTerm *= (1.0 - PID_ITERM_LEAK);
-            lastITerm = iTerm; // keep diagnostics consistent
         }
 
         return output;
     }
 
-    void reset()
+    void resetMeasurementHistory()
     {
         iTerm = 0;
+        output = 0;
         lastInput = input;
         lastFilteredInput = input;
         filteredInput = input;
-        smoothedSetpoint = setpoint;
         lastTime = millis();
         wasOutputSaturated = false;
         wasIntegralSaturated = false;
+        lastPTerm = 0;
+        lastITerm = 0;
+        lastDTerm = 0;
+        lastDt = 0;
+    }
+
+    void reset()
+    {
+        resetMeasurementHistory();
+        smoothedSetpoint = setpoint;
+    }
+
+    void setEnabled(bool enable)
+    {
+        // Start a new measurement history when resuming control.
+        if (enable && !enabled)
+        {
+            resetMeasurementHistory();
+        }
+        enabled = enable;
     }
 
     void setTunings(double p, double i, double d)
@@ -2737,6 +2753,21 @@ void imuTask(void *parameter)
     }
 }
 
+// Call while holding pidMutex.
+static void resetPIDOutputs()
+{
+    rollPID.setEnabled(false);
+    pitchPID.setEnabled(false);
+    yawPID.setEnabled(false);
+    altitudePID.setEnabled(false);
+    rollRatePID.setEnabled(false);
+    pitchRatePID.setEnabled(false);
+    pidRollOutput = 0.0;
+    pidPitchOutput = 0.0;
+    pidYawOutput = 0.0;
+    pidAltitudeOutput = 0.0;
+}
+
 // PID Control Task - Runs at 200Hz for smooth control to match WiFi code
 void pidControlTask(void *parameter)
 {
@@ -2762,10 +2793,8 @@ void pidControlTask(void *parameter)
                             // Convert control inputs to angle setpoints with limits and smoothing
                             // Apply maximum angle limits for safety
                             // Roll stick mapping: positive stick -> positive roll angle
-                            float rollSetpointRaw = map(receivedControl.roll, -3000, 3000,
-                                                        -pidConfig.max_angle, pidConfig.max_angle);
-                            float pitchSetpointRaw = map(receivedControl.pitch, -3000, 3000,
-                                                         -pidConfig.max_angle, pidConfig.max_angle);
+                            double rollSetpointRaw = constrain(receivedControl.roll / 3000.0, -1.0, 1.0) * pidConfig.max_angle;
+                            double pitchSetpointRaw = constrain(receivedControl.pitch / 3000.0, -1.0, 1.0) * pidConfig.max_angle;
 
                             // Slew limiting for roll/pitch setpoints (deg/sec)
                             float maxDeltaAngle = PID_SETPOINT_SLEW_ROLL_PITCH * (PID_LOOP_PERIOD / 1000.0f);
@@ -2781,8 +2810,7 @@ void pidControlTask(void *parameter)
                             pitchPID.setpoint = constrain(pitchSetpointRaw, -pidConfig.max_angle, pidConfig.max_angle);
 
                             // Yaw is rate control (deg/s), not angle - apply rate limits
-                            float yawRateSetpointRaw = map(receivedControl.yaw, -3000, 3000,
-                                                           -pidConfig.max_yaw_rate, pidConfig.max_yaw_rate);
+                            double yawRateSetpointRaw = constrain(receivedControl.yaw / 3000.0, -1.0, 1.0) * pidConfig.max_yaw_rate;
                             // Slew limit yaw rate changes
                             float maxDeltaYaw = PID_SETPOINT_SLEW_YAW_RATE * (PID_LOOP_PERIOD / 1000.0f);
                             float yDelta = yawRateSetpointRaw - yawPID.setpoint;
@@ -2790,61 +2818,39 @@ void pidControlTask(void *parameter)
                                 yawRateSetpointRaw = yawPID.setpoint + copysign(maxDeltaYaw, yDelta);
                             yawPID.setpoint = constrain(yawRateSetpointRaw, -pidConfig.max_yaw_rate, pidConfig.max_yaw_rate);
 
-                            // Choose control topology
-                            if (!USE_CASCADED_ANGLE_RATE)
-                            {
-                                // Direct angle stabilization (current behavior)
-                                rollPID.input = imuData.roll;
-                                pitchPID.input = imuData.pitch;
-                                yawPID.input = imuData.yawRate; // Rate control for yaw
+                            rollPID.input = imuData.roll;
+                            pitchPID.input = imuData.pitch;
+                            yawPID.input = imuData.yawRate;
+                            rollPID.setEnabled(true);
+                            pitchPID.setEnabled(true);
+                            yawPID.setEnabled(true);
 
-                                rollPID.enabled = true;
-                                pitchPID.enabled = true;
-                                yawPID.enabled = true;
-                            }
-                            else
-                            {
-                                // Cascaded control: Angle outer loop generates desired rate setpoints
-                                // Outer loop uses rollPID/pitchPID as angle controllers, output interpreted as desired rate
-                                rollPID.input = imuData.roll;
-                                pitchPID.input = imuData.pitch;
-                                rollPID.enabled = true;
-                                pitchPID.enabled = true;
-                                double desiredRollRate = constrain(rollPID.compute(), -MAX_ROLL_PITCH_RATE, MAX_ROLL_PITCH_RATE);
-                                double desiredPitchRate = constrain(pitchPID.compute(), -MAX_ROLL_PITCH_RATE, MAX_ROLL_PITCH_RATE);
+                            const float throttleFraction = (receivedControl.throttle + 3000.0f) / 6000.0f;
+                            const bool allowIntegral = throttleFraction > PID_THROTTLE_GATE;
+                            rollPID.setIntegralEnabled(allowIntegral);
+                            pitchPID.setIntegralEnabled(allowIntegral);
+                            yawPID.setIntegralEnabled(allowIntegral);
 
-                                // Inner rate loop tracks gyro rates
-                                rollRatePID.setpoint = desiredRollRate;
-                                pitchRatePID.setpoint = desiredPitchRate;
+                            const double rollOutput = rollPID.compute();
+                            const double pitchOutput = pitchPID.compute();
+                            if (USE_CASCADED_ANGLE_RATE)
+                            {
+                                // The outer angle outputs are targets for the inner rate controllers.
+                                rollRatePID.setpoint = constrain(rollOutput, -MAX_ROLL_PITCH_RATE, MAX_ROLL_PITCH_RATE);
+                                pitchRatePID.setpoint = constrain(pitchOutput, -MAX_ROLL_PITCH_RATE, MAX_ROLL_PITCH_RATE);
                                 rollRatePID.input = imuData.rollRate;
                                 pitchRatePID.input = imuData.pitchRate;
-                                rollRatePID.enabled = true;
-                                pitchRatePID.enabled = true;
-
-                                // Yaw remains rate control
-                                yawPID.input = imuData.yawRate;
-                                yawPID.enabled = true;
-                            }
-
-                            // Integrator gating: disable integral accumulation when throttle very low (< ~10%)
-                            // Map receivedControl.throttle (-3000..3000) to [0..1]
-                            float normThrottle = (receivedControl.throttle + 3000.0f) / 6000.0f; // 0..1
-                            bool allowI = normThrottle > PID_THROTTLE_GATE;                      // configurable threshold (35%)
-                            rollPID.setIntegralEnabled(allowI);
-                            pitchPID.setIntegralEnabled(allowI);
-                            yawPID.setIntegralEnabled(allowI); // yaw may also benefit from gating on ground
-
-                            // Compute PID outputs
-                            if (!USE_CASCADED_ANGLE_RATE)
-                            {
-                                pidRollOutput = rollPID.compute();
-                                pidPitchOutput = pitchPID.compute();
+                                rollRatePID.setEnabled(true);
+                                pitchRatePID.setEnabled(true);
+                                rollRatePID.setIntegralEnabled(allowIntegral);
+                                pitchRatePID.setIntegralEnabled(allowIntegral);
+                                pidRollOutput = rollRatePID.compute();
+                                pidPitchOutput = pitchRatePID.compute();
                             }
                             else
                             {
-                                // Use inner rate loop outputs for roll/pitch
-                                pidRollOutput = rollRatePID.compute();
-                                pidPitchOutput = pitchRatePID.compute();
+                                pidRollOutput = rollOutput;
+                                pidPitchOutput = pitchOutput;
                             }
                             pidYawOutput = yawPID.compute();
                             // Yaw feed-forward term (setpoint in deg/s)
@@ -2863,7 +2869,7 @@ void pidControlTask(void *parameter)
                             {
                                 // Use pressure altitude for altitude hold
                                 altitudePID.input = getFilteredAltitude();
-                                altitudePID.enabled = true;
+                                altitudePID.setEnabled(true);
 
                                 // Limit altitude changes to reasonable climb rate
                                 float altitudeError = altitudePID.setpoint - altitudePID.input;
@@ -2882,22 +2888,14 @@ void pidControlTask(void *parameter)
                             }
                             else
                             {
-                                altitudePID.enabled = false;
+                                altitudePID.setEnabled(false);
                                 pidAltitudeOutput = 0.0;
                             }
                         }
                         else
                         {
                             // Manual mode - disable all PID controllers
-                            rollPID.enabled = false;
-                            pitchPID.enabled = false;
-                            yawPID.enabled = false;
-                            altitudePID.enabled = false;
-
-                            pidRollOutput = 0.0;
-                            pidPitchOutput = 0.0;
-                            pidYawOutput = 0.0;
-                            pidAltitudeOutput = 0.0;
+                            resetPIDOutputs();
                         }
 
                         // Release mutexes in reverse order
@@ -3017,10 +3015,7 @@ void pidControlTask(void *parameter)
             // PID disabled or IMU not ready
             if (xSemaphoreTake(pidMutex, pdMS_TO_TICKS(5)) == pdTRUE)
             {
-                pidRollOutput = 0.0;
-                pidPitchOutput = 0.0;
-                pidYawOutput = 0.0;
-                pidAltitudeOutput = 0.0;
+                resetPIDOutputs();
                 xSemaphoreGive(pidMutex);
             }
         }
