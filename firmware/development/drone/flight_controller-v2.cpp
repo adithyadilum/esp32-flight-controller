@@ -2634,10 +2634,10 @@ void setupWebServer()
     // API: Flight data endpoint
     server.on("/api/flight_data", HTTP_GET, []()
               {
-        StaticJsonDocument<1024> doc;
+        JsonDocument doc;
         
         // Flight status
-        JsonObject status = doc.createNestedObject("status");
+        JsonObject status = doc["status"].to<JsonObject>();
         status["armed"] = flightState.motors_armed;
         status["mode"] = (flightState.mode == MODE_MANUAL) ? "MANUAL" : 
                        (flightState.mode == MODE_STABILIZE) ? "STABILIZE" : "DISARMED";
@@ -2645,7 +2645,7 @@ void setupWebServer()
         status["emergency"] = flightState.emergency_stop;
         
         // Sensor data
-        JsonObject sensors = doc.createNestedObject("sensors");
+        JsonObject sensors = doc["sensors"].to<JsonObject>();
         if (xSemaphoreTake(sensorMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
             sensors["roll"] = sensorData.roll_angle;
             sensors["pitch"] = sensorData.pitch_angle;
@@ -2674,7 +2674,7 @@ void setupWebServer()
             server.send(400, "text/plain", "No data");
             return;
         }
-        StaticJsonDocument<256> doc;
+        JsonDocument doc;
         DeserializationError err = deserializeJson(doc, server.arg("plain"));
         if (err) {
             server.send(400, "text/plain", "Bad JSON");
@@ -2744,9 +2744,11 @@ void setupWebServer()
     server.on("/api/pid_update", HTTP_POST, []()
               {
         if (server.hasArg("plain")) {
-            StaticJsonDocument<768> doc;
+            JsonDocument doc;
             deserializeJson(doc, server.arg("plain"));
             
+            const JsonObjectConst params = doc.as<JsonObjectConst>();
+
             // Update PID parameters
             pidParams.roll_kp = doc["roll_p"];
             pidParams.roll_ki = doc["roll_i"];
@@ -2757,20 +2759,20 @@ void setupWebServer()
             pidParams.yaw_kp = doc["yaw_p"];
             pidParams.yaw_ki = doc["yaw_i"];
             pidParams.yaw_kd = doc["yaw_d"];
-            if (doc.containsKey("alt_p")) pidParams.altitude_kp = doc["alt_p"].as<double>();
-            if (doc.containsKey("alt_i")) pidParams.altitude_ki = doc["alt_i"].as<double>();
-            if (doc.containsKey("alt_d")) pidParams.altitude_kd = doc["alt_d"].as<double>();
+            if (!params["alt_p"].isUnbound()) pidParams.altitude_kp = doc["alt_p"].as<double>();
+            if (!params["alt_i"].isUnbound()) pidParams.altitude_ki = doc["alt_i"].as<double>();
+            if (!params["alt_d"].isUnbound()) pidParams.altitude_kd = doc["alt_d"].as<double>();
             // Extended mixer / control constants (live tuning)
-            if (doc.containsKey("mix_kr")) MIX_KR = doc["mix_kr"]; 
-            if (doc.containsKey("mix_kp")) MIX_KP = doc["mix_kp"]; 
-            if (doc.containsKey("mix_ky")) MIX_KY = doc["mix_ky"]; 
-            if (doc.containsKey("manual_axis_gain")) manualAxisGain = doc["manual_axis_gain"].as<float>();
-            if (doc.containsKey("throttle_gate"))    throttleGate   = doc["throttle_gate"].as<float>();
-            if (doc.containsKey("slew_rp"))          slewRateRP     = doc["slew_rp"].as<float>();
-            if (doc.containsKey("slew_yaw"))         slewRateYaw    = doc["slew_yaw"].as<float>();
-            if (doc.containsKey("yaw_ff"))           yawFeedForward = doc["yaw_ff"].as<float>();
-            if (doc.containsKey("hover_thr"))        flightState.hover_throttle = doc["hover_thr"].as<float>();
-            if (doc.containsKey("i_leak")) {
+            if (!params["mix_kr"].isUnbound()) MIX_KR = doc["mix_kr"];
+            if (!params["mix_kp"].isUnbound()) MIX_KP = doc["mix_kp"];
+            if (!params["mix_ky"].isUnbound()) MIX_KY = doc["mix_ky"];
+            if (!params["manual_axis_gain"].isUnbound()) manualAxisGain = doc["manual_axis_gain"].as<float>();
+            if (!params["throttle_gate"].isUnbound())    throttleGate   = doc["throttle_gate"].as<float>();
+            if (!params["slew_rp"].isUnbound())          slewRateRP     = doc["slew_rp"].as<float>();
+            if (!params["slew_yaw"].isUnbound())         slewRateYaw    = doc["slew_yaw"].as<float>();
+            if (!params["yaw_ff"].isUnbound())           yawFeedForward = doc["yaw_ff"].as<float>();
+            if (!params["hover_thr"].isUnbound())        flightState.hover_throttle = doc["hover_thr"].as<float>();
+            if (!params["i_leak"].isUnbound()) {
                 float leak = doc["i_leak"].as<float>();
                 leak = constrain(leak, 0.0f, 0.05f);
                 rollPID.iTermLeak = leak; pitchPID.iTermLeak = leak; yawPID.iTermLeak = leak; altitudePID.iTermLeak = leak; rollRatePID.iTermLeak = leak; pitchRatePID.iTermLeak = leak;
@@ -2783,22 +2785,22 @@ void setupWebServer()
             altitudePID.setTunings(pidParams.altitude_kp, pidParams.altitude_ki, pidParams.altitude_kd);
             
             // Advanced fusion/control toggles and parameters
-            if (doc.containsKey("use_kalman")) {
+            if (!params["use_kalman"].isUnbound()) {
                 USE_KALMAN_ATTITUDE = doc["use_kalman"].as<bool>();
             }
-            if (doc.containsKey("kalman_rate_std")) KALMAN_RATE_STD = doc["kalman_rate_std"].as<float>();
-            if (doc.containsKey("kalman_meas_std")) KALMAN_MEAS_STD = doc["kalman_meas_std"].as<float>();
+            if (!params["kalman_rate_std"].isUnbound()) KALMAN_RATE_STD = doc["kalman_rate_std"].as<float>();
+            if (!params["kalman_meas_std"].isUnbound()) KALMAN_MEAS_STD = doc["kalman_meas_std"].as<float>();
 
-            if (doc.containsKey("use_cascaded")) {
+            if (!params["use_cascaded"].isUnbound()) {
                 USE_CASCADED_ANGLE_RATE = doc["use_cascaded"].as<bool>();
             }
-            if (doc.containsKey("max_rp_rate")) MAX_ROLL_PITCH_RATE = doc["max_rp_rate"].as<float>();
-            if (doc.containsKey("rate_roll_p")) ratePidParams.roll_kp = doc["rate_roll_p"].as<double>();
-            if (doc.containsKey("rate_roll_i")) ratePidParams.roll_ki = doc["rate_roll_i"].as<double>();
-            if (doc.containsKey("rate_roll_d")) ratePidParams.roll_kd = doc["rate_roll_d"].as<double>();
-            if (doc.containsKey("rate_pitch_p")) ratePidParams.pitch_kp = doc["rate_pitch_p"].as<double>();
-            if (doc.containsKey("rate_pitch_i")) ratePidParams.pitch_ki = doc["rate_pitch_i"].as<double>();
-            if (doc.containsKey("rate_pitch_d")) ratePidParams.pitch_kd = doc["rate_pitch_d"].as<double>();
+            if (!params["max_rp_rate"].isUnbound()) MAX_ROLL_PITCH_RATE = doc["max_rp_rate"].as<float>();
+            if (!params["rate_roll_p"].isUnbound()) ratePidParams.roll_kp = doc["rate_roll_p"].as<double>();
+            if (!params["rate_roll_i"].isUnbound()) ratePidParams.roll_ki = doc["rate_roll_i"].as<double>();
+            if (!params["rate_roll_d"].isUnbound()) ratePidParams.roll_kd = doc["rate_roll_d"].as<double>();
+            if (!params["rate_pitch_p"].isUnbound()) ratePidParams.pitch_kp = doc["rate_pitch_p"].as<double>();
+            if (!params["rate_pitch_i"].isUnbound()) ratePidParams.pitch_ki = doc["rate_pitch_i"].as<double>();
+            if (!params["rate_pitch_d"].isUnbound()) ratePidParams.pitch_kd = doc["rate_pitch_d"].as<double>();
 
             // Apply to inner rate PIDs
             rollRatePID.setTunings(ratePidParams.roll_kp, ratePidParams.roll_ki, ratePidParams.roll_kd);
@@ -2814,7 +2816,7 @@ void setupWebServer()
     server.on("/api/motor_calibration", HTTP_POST, []()
               {
         if (server.hasArg("plain")) {
-            StaticJsonDocument<256> doc;
+            JsonDocument doc;
             deserializeJson(doc, server.arg("plain"));
             
             // Update motor calibration offsets
@@ -2834,7 +2836,7 @@ void setupWebServer()
     // API: Debug Data for Web Dashboard
     server.on("/api/debug", HTTP_GET, []()
               {
-        StaticJsonDocument<1024> doc;
+        JsonDocument doc;
         
         // Status Section
         doc["status"]["mode"] = debugData.flight_mode;
