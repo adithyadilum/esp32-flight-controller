@@ -14,7 +14,9 @@
 #include <Adafruit_AHTX0.h>
 #include <Adafruit_Sensor.h>
 #include <VL53L0X.h>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 
 #if __has_include("dashboard_secrets.h")
 #include "dashboard_secrets.h"
@@ -33,10 +35,6 @@ WebServer server(80);
 // Component Pins (same as your main project)
 #define NRF_CE_PIN 4
 #define NRF_CSN_PIN 5
-#define ESC1_PIN 13 // Front Right (CCW)
-#define ESC2_PIN 12 // Back Right (CW)
-#define ESC3_PIN 14 // Front Left (CW)
-#define ESC4_PIN 27 // Back Left (CCW)
 #define LED_R1_PIN 25
 #define LED_G1_PIN 33
 #define LED_B1_PIN 32
@@ -50,9 +48,15 @@ WebServer server(80);
 // PCA9548A I2C Multiplexer
 #define PCA9548A_ADDR 0x70
 
+// ESC order is front right, back right, front left, back left.
+constexpr uint8_t MOTOR_PINS[] = {13, 12, 14, 27};
+constexpr size_t MOTOR_COUNT = sizeof(MOTOR_PINS) / sizeof(MOTOR_PINS[0]);
+constexpr int MOTOR_MIN_PWM = 1000;
+constexpr int MOTOR_MAX_PWM = 2000;
+
 // Component Objects
 RF24 radio(NRF_CE_PIN, NRF_CSN_PIN);
-Servo esc1, esc2, esc3, esc4;
+Servo escs[MOTOR_COUNT];
 Adafruit_MPU6050 mpu;
 Adafruit_BME280 bme;
 ScioSense_ENS160 ens160(ENS160_I2CADDR_1); // Use 0x53 for combo module
@@ -138,16 +142,11 @@ float reference_pressure = 1013.25; // Sea level pressure in hPa
 // Motor Control
 struct MotorControl
 {
-    int esc1_pwm = 1000;
-    int esc2_pwm = 1000;
-    int esc3_pwm = 1000;
-    int esc4_pwm = 1000;
-    int master_pwm = 1000;
+    int pwm[MOTOR_COUNT] = {};
     bool motors_armed = false;
 };
 MotorControl motorControl;
 
-constexpr int HOVER_TEST_MIN_PWM = 1000;
 constexpr int HOVER_TEST_MAX_PWM = 1500;
 constexpr int HOVER_TEST_PWM_STEP = 10;
 constexpr unsigned long HOVER_TEST_STEP_MS = 500;
@@ -156,7 +155,7 @@ struct HoverThrottleTest
 {
     bool active = false;
     unsigned long lastStep = 0;
-    int pwm = HOVER_TEST_MIN_PWM;
+    int pwm = MOTOR_MIN_PWM;
 };
 HoverThrottleTest hoverTest;
 
@@ -175,7 +174,32 @@ struct CalibrationData
 };
 CalibrationData calibration;
 
-const char *dashboard_html = R"rawliteral(
+void setMotorPwm(size_t motor, int pwm)
+{
+    escs[motor].writeMicroseconds(pwm);
+    motorControl.pwm[motor] = pwm;
+}
+
+void setAllMotorPwm(int pwm, unsigned long delayMs = 0)
+{
+    for (size_t motor = 0; motor < MOTOR_COUNT; ++motor)
+    {
+        setMotorPwm(motor, pwm);
+        if (delayMs > 0)
+        {
+            delay(delayMs);
+        }
+    }
+}
+
+void disarmMotors()
+{
+    hoverTest.active = false;
+    motorControl.motors_armed = false;
+    setAllMotorPwm(MOTOR_MIN_PWM, 10);
+}
+
+const char dashboard_html[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html>
 <head>
@@ -341,9 +365,8 @@ const char *dashboard_html = R"rawliteral(
     </div>
 
     <script>
-        // Throttle motor updates to prevent flooding
-        let motorUpdateTimeout = null;
-        let masterUpdateTimeout = null;
+        const pendingMotorUpdates = new Map();
+        let motorRequest = Promise.resolve();
 
         function checkResponse(response) {
             if (!response.ok) {
@@ -433,76 +456,72 @@ const char *dashboard_html = R"rawliteral(
             `;
         }
         
-        function updateMasterMotor(value) {
-            document.getElementById('master_val').textContent = value + ' us';
-            
-            // Update individual sliders to match immediately
-            for(let i = 1; i <= 4; i++) {
-                document.getElementById(`esc${i}`).value = value;
-                document.getElementById(`esc${i}_val`).textContent = value + ' us';
+        function cancelMotorUpdates() {
+            for (const [target, timeout] of pendingMotorUpdates) {
+                clearTimeout(timeout);
+                if (target !== 'master') {
+                    document.getElementById('esc' + target + '_status').textContent = '';
+                }
             }
-            
-            // Throttle the actual motor update requests
-            if (masterUpdateTimeout) clearTimeout(masterUpdateTimeout);
-            masterUpdateTimeout = setTimeout(() => {
-                const formData = new FormData();
-                formData.append('pwm', value);
-                
-                fetch('/api/motor/master', { 
-                    method: 'POST',
-                    body: formData
-                })
-                .then(response => {
-                    if (!response.ok) {
-                        throw new Error(`HTTP ${response.status}`);
-                    }
-                    console.log('Master motor updated to:', value);
-                })
-                .catch(error => {
-                    console.error('Master motor update failed:', error);
-                    log('Error updating master motor: ' + error);
-                });
-            }, 100); // 100ms throttle
+            pendingMotorUpdates.clear();
         }
-        
+
+        function updateMasterMotor(value) {
+            cancelMotorUpdates();
+            document.getElementById('master_val').textContent = value + ' us';
+
+            for (let motor = 1; motor <= 4; ++motor) {
+                document.getElementById('esc' + motor).value = value;
+                document.getElementById('esc' + motor + '_val').textContent = value + ' us';
+                document.getElementById('esc' + motor + '_status').textContent = '';
+            }
+
+            queueMotorUpdate('master', value);
+        }
+
         function updateMotor(motor, value) {
-            document.getElementById(`esc${motor}_val`).textContent = value + ' us';
-            document.getElementById(`esc${motor}_status`).textContent = 'Sending...';
-            
-            // Throttle the motor update requests
-            if (motorUpdateTimeout) clearTimeout(motorUpdateTimeout);
-            motorUpdateTimeout = setTimeout(() => {
-                const formData = new FormData();
-                formData.append('pwm', value);
-                
-                fetch(`/api/motor/${motor}`, { 
-                    method: 'POST',
-                    body: formData
-                })
-                .then(response => {
-                    if (!response.ok) {
-                        throw new Error(`HTTP ${response.status}`);
-                    }
-                    console.log(`Motor ${motor} updated to:`, value);
-                    document.getElementById(`esc${motor}_status`).textContent = '✓ Sent';
-                    setTimeout(() => {
-                        document.getElementById(`esc${motor}_status`).textContent = '';
-                    }, 1000);
-                })
-                .catch(error => {
-                    console.error(`Motor ${motor} update failed:`, error);
-                    document.getElementById(`esc${motor}_status`).textContent = '✗ Failed';
-                    document.getElementById(`esc${motor}_status`).style.color = 'red';
-                    log(`Error updating motor ${motor}: ` + error);
-                    setTimeout(() => {
-                        document.getElementById(`esc${motor}_status`).textContent = '';
-                        document.getElementById(`esc${motor}_status`).style.color = 'green';
-                    }, 2000);
-                });
-            }, 100); // 100ms throttle
+            document.getElementById('esc' + motor + '_val').textContent = value + ' us';
+            const status = document.getElementById('esc' + motor + '_status');
+            status.textContent = 'Sending...';
+            status.style.color = '';
+            queueMotorUpdate(motor, value, status);
         }
-        
+
+        function queueMotorUpdate(target, value, status) {
+            clearTimeout(pendingMotorUpdates.get(target));
+
+            // Debounce each control independently, then transmit requests in order.
+            const timeout = setTimeout(() => {
+                motorRequest = motorRequest.then(async () => {
+                    if (pendingMotorUpdates.get(target) !== timeout) {
+                        return;
+                    }
+                    try {
+                        checkResponse(await fetch('/api/motor/' + target, {
+                            method: 'POST',
+                            body: new URLSearchParams({ pwm: value })
+                        }));
+                        if (status && pendingMotorUpdates.get(target) === timeout) {
+                            status.textContent = '? Sent';
+                        }
+                    } catch (error) {
+                        if (status && pendingMotorUpdates.get(target) === timeout) {
+                            status.textContent = '? Failed';
+                            status.style.color = 'red';
+                        }
+                        log('Error updating motor ' + target + ': ' + error);
+                    } finally {
+                        if (pendingMotorUpdates.get(target) === timeout) {
+                            pendingMotorUpdates.delete(target);
+                        }
+                    }
+                });
+            }, 100);
+            pendingMotorUpdates.set(target, timeout);
+        }
+
         function armMotors() {
+            cancelMotorUpdates();
             fetch('/api/motors/arm', { method: 'POST' })
                 .then(checkResponse)
                 .then(() => log('Motors ARMED'))
@@ -510,6 +529,7 @@ const char *dashboard_html = R"rawliteral(
         }
         
         function disarmMotors() {
+            cancelMotorUpdates();
             fetch('/api/motors/disarm', { method: 'POST' })
                 .then(checkResponse)
                 .then(() => log('Motors DISARMED'))
@@ -609,7 +629,7 @@ void updateSensorReadings();
 void updateToFSensors();
 void calibrateESCs();
 void startHoverThrottleTest();
-void updateHoverThrottleTest(bool connected);
+void updateHoverThrottleTest();
 void calibrateMPU6050();
 void calibrateENS160();
 void calibrateBME280Altitude();
@@ -647,7 +667,12 @@ void loop()
     {
         server.handleClient();
     }
-    updateHoverThrottleTest(status.wifi);
+    else if (motorControl.motors_armed)
+    {
+        disarmMotors();
+        Serial.println("Wi-Fi disconnected; motors disarmed");
+    }
+    updateHoverThrottleTest();
 
     // Update sensors less frequently
     updateSensorReadings();
@@ -656,7 +681,7 @@ void loop()
     if (millis() - lastPrint > 5000)
     {
         lastPrint = millis();
-        Serial.printf("System running - Free heap: %d bytes\n", ESP.getFreeHeap());
+        Serial.printf("System running - Free heap: %lu bytes\n", static_cast<unsigned long>(ESP.getFreeHeap()));
         Serial.printf("Motors armed: %s\n", motorControl.motors_armed ? "YES" : "NO");
         Serial.printf("WiFi status: %s\n", status.wifi ? "Connected" : "Disconnected");
         Serial.printf("Battery: %.2fV (%.1f%%)\n", sensorData.battery_voltage, sensorData.battery_percentage);
@@ -674,8 +699,8 @@ void loop()
         if (motorControl.motors_armed)
         {
             Serial.printf("Motor PWM values - ESC1:%d ESC2:%d ESC3:%d ESC4:%d\n",
-                          motorControl.esc1_pwm, motorControl.esc2_pwm,
-                          motorControl.esc3_pwm, motorControl.esc4_pwm);
+                          motorControl.pwm[0], motorControl.pwm[1],
+                          motorControl.pwm[2], motorControl.pwm[3]);
         }
     }
 
@@ -980,19 +1005,15 @@ void initializeComponents()
     Serial.println("GPS initialized");
 
     // Initialize ESCs
-    esc1.attach(ESC1_PIN, 1000, 2000);
-    esc2.attach(ESC2_PIN, 1000, 2000);
-    esc3.attach(ESC3_PIN, 1000, 2000);
-    esc4.attach(ESC4_PIN, 1000, 2000);
-
-    // Set to minimum
-    esc1.writeMicroseconds(1000);
-    esc2.writeMicroseconds(1000);
-    esc3.writeMicroseconds(1000);
-    esc4.writeMicroseconds(1000);
-
     status.escs = true;
-    Serial.println("ESCs initialized");
+    for (size_t motor = 0; motor < MOTOR_COUNT; ++motor)
+    {
+        escs[motor].attach(MOTOR_PINS[motor], MOTOR_MIN_PWM, MOTOR_MAX_PWM);
+        status.escs = escs[motor].attached() && status.escs;
+    }
+    setAllMotorPwm(MOTOR_MIN_PWM);
+
+    Serial.println(status.escs ? "ESCs initialized" : "One or more ESC outputs could not be attached");
 }
 
 void connectWiFi()
@@ -1033,11 +1054,43 @@ bool rejectDuringHoverTest()
     return true;
 }
 
+bool readMotorCommand(int &pwm)
+{
+    if (rejectDuringHoverTest())
+    {
+        return false;
+    }
+    if (!motorControl.motors_armed)
+    {
+        server.send(409, "text/plain", "Arm the motors before changing PWM");
+        return false;
+    }
+    if (!server.hasArg("pwm"))
+    {
+        server.send(400, "text/plain", "Missing PWM parameter");
+        return false;
+    }
+
+    const String value = server.arg("pwm");
+    const char *const start = value.c_str();
+    char *end = nullptr;
+    errno = 0;
+    const long parsed = std::strtol(start, &end, 10);
+    if (end == start || end != start + value.length() || errno == ERANGE)
+    {
+        server.send(400, "text/plain", "PWM must be a whole number");
+        return false;
+    }
+
+    pwm = static_cast<int>(constrain(parsed, MOTOR_MIN_PWM, MOTOR_MAX_PWM));
+    return true;
+}
+
 void setupWebServer()
 {
     // Serve dashboard
     server.on("/", HTTP_GET, []()
-              { server.send(200, "text/html", dashboard_html); });
+              { server.send_P(200, PSTR("text/html"), dashboard_html); });
 
     // API endpoint for sensor data
     server.on("/api/data", HTTP_GET, []()
@@ -1095,7 +1148,9 @@ void setupWebServer()
         sensorsObj["rssi"] = sensorData.rssi;
         
         String response;
-        if (doc.overflowed() || serializeJson(doc, response) == 0) {
+        const size_t expectedSize = measureJson(doc);
+        if (doc.overflowed() || !response.reserve(expectedSize) ||
+            serializeJson(doc, response) != expectedSize) {
             Serial.println("ERROR: Failed to serialize JSON");
             server.send(500, "text/plain", "JSON serialization failed");
             return;
@@ -1103,234 +1158,46 @@ void setupWebServer()
         
         server.send(200, "application/json", response); });
 
-    // Motor control endpoints with explicit pattern matching
-    server.on("/api/motor/master", HTTP_POST, []()
-              { 
-        if (rejectDuringHoverTest()) {
-            return;
+    server.on("/api/motor/master", HTTP_POST, []() {
+        int pwm;
+        if (readMotorCommand(pwm)) {
+            setAllMotorPwm(pwm, 1);
+            server.send(200, "text/plain", "OK");
         }
-        Serial.println("=== MASTER MOTOR CONTROL REQUEST ===");
-        if (!server.hasArg("pwm")) {
-            server.send(400, "text/plain", "Missing PWM parameter");
-            return;
-        }
-        
-        String pwmStr = server.arg("pwm");
-        Serial.printf("Received PWM string: %s\n", pwmStr.c_str());
-        
-        int pwm = pwmStr.toInt();
-        Serial.printf("Parsed PWM value: %d\n", pwm);
-        
-        pwm = constrain(pwm, 1000, 2000); // Safety constraint
-        Serial.printf("Constrained PWM: %d us\n", pwm);
-        Serial.printf("Motors armed status: %s\n", motorControl.motors_armed ? "TRUE" : "FALSE");
-        
-        if (motorControl.motors_armed) {
-            Serial.println("Writing to ESCs...");
-            esc1.writeMicroseconds(pwm);
-            delay(1);
-            esc2.writeMicroseconds(pwm);
-            delay(1);
-            esc3.writeMicroseconds(pwm);
-            delay(1);
-            esc4.writeMicroseconds(pwm);
-            delay(1);
-            
-            motorControl.esc1_pwm = pwm;
-            motorControl.esc2_pwm = pwm;
-            motorControl.esc3_pwm = pwm;
-            motorControl.esc4_pwm = pwm;
-            motorControl.master_pwm = pwm;
-            Serial.printf("All motors updated to %d us\n", pwm);
-        } else {
-            Serial.println("Motors not armed - ignoring command");
-        }
-        Serial.println("=== END MASTER MOTOR CONTROL ===");
-        server.send(200, "text/plain", "OK"); });
+    });
 
-    server.on("/api/motor/1", HTTP_POST, []()
-              { 
-        if (rejectDuringHoverTest()) {
-            return;
-        }
-        Serial.println("=== MOTOR 1 CONTROL REQUEST ===");
-        if (!server.hasArg("pwm")) {
-            server.send(400, "text/plain", "Missing PWM parameter");
-            return;
-        }
-        
-        String pwmStr = server.arg("pwm");
-        Serial.printf("Received PWM string: %s\n", pwmStr.c_str());
-        
-        int pwm = pwmStr.toInt();
-        Serial.printf("Parsed PWM value: %d\n", pwm);
-        
-        pwm = constrain(pwm, 1000, 2000);
-        Serial.printf("Constrained PWM: %d us\n", pwm);
-        Serial.printf("Motors armed status: %s\n", motorControl.motors_armed ? "TRUE" : "FALSE");
-        
-        if (motorControl.motors_armed) {
-            Serial.println("Writing to ESC1...");
-            esc1.writeMicroseconds(pwm);
-            motorControl.esc1_pwm = pwm;
-            Serial.printf("Motor 1 updated to %d us\n", pwm);
-        } else {
-            Serial.println("Motors not armed - ignoring command");
-        }
-        Serial.println("=== END MOTOR 1 CONTROL ===");
-        server.send(200, "text/plain", "OK"); });
+    for (size_t motor = 0; motor < MOTOR_COUNT; ++motor)
+    {
+        const String path = String("/api/motor/") + (motor + 1);
+        server.on(path, HTTP_POST, [motor]() {
+            int pwm;
+            if (readMotorCommand(pwm)) {
+                setMotorPwm(motor, pwm);
+                server.send(200, "text/plain", "OK");
+            }
+        });
+    }
 
-    server.on("/api/motor/2", HTTP_POST, []()
-              { 
+    server.on("/api/motors/arm", HTTP_POST, []() {
         if (rejectDuringHoverTest()) {
             return;
         }
-        Serial.println("=== MOTOR 2 CONTROL REQUEST ===");
-        if (!server.hasArg("pwm")) {
-            server.send(400, "text/plain", "Missing PWM parameter");
+        if (!status.escs) {
+            server.send(503, "text/plain", "ESC outputs are unavailable");
             return;
         }
-        
-        String pwmStr = server.arg("pwm");
-        Serial.printf("Received PWM string: %s\n", pwmStr.c_str());
-        
-        int pwm = pwmStr.toInt();
-        Serial.printf("Parsed PWM value: %d\n", pwm);
-        
-        pwm = constrain(pwm, 1000, 2000);
-        Serial.printf("Constrained PWM: %d us\n", pwm);
-        Serial.printf("Motors armed status: %s\n", motorControl.motors_armed ? "TRUE" : "FALSE");
-        
-        if (motorControl.motors_armed) {
-            Serial.println("Writing to ESC2...");
-            esc2.writeMicroseconds(pwm);
-            motorControl.esc2_pwm = pwm;
-            Serial.printf("Motor 2 updated to %d us\n", pwm);
-        } else {
-            Serial.println("Motors not armed - ignoring command");
-        }
-        Serial.println("=== END MOTOR 2 CONTROL ===");
-        server.send(200, "text/plain", "OK"); });
 
-    server.on("/api/motor/3", HTTP_POST, []()
-              { 
-        if (rejectDuringHoverTest()) {
-            return;
-        }
-        Serial.println("=== MOTOR 3 CONTROL REQUEST ===");
-        if (!server.hasArg("pwm")) {
-            server.send(400, "text/plain", "Missing PWM parameter");
-            return;
-        }
-        
-        String pwmStr = server.arg("pwm");
-        Serial.printf("Received PWM string: %s\n", pwmStr.c_str());
-        
-        int pwm = pwmStr.toInt();
-        Serial.printf("Parsed PWM value: %d\n", pwm);
-        
-        pwm = constrain(pwm, 1000, 2000);
-        Serial.printf("Constrained PWM: %d us\n", pwm);
-        Serial.printf("Motors armed status: %s\n", motorControl.motors_armed ? "TRUE" : "FALSE");
-        
-        if (motorControl.motors_armed) {
-            Serial.println("Writing to ESC3...");
-            esc3.writeMicroseconds(pwm);
-            motorControl.esc3_pwm = pwm;
-            Serial.printf("Motor 3 updated to %d us\n", pwm);
-        } else {
-            Serial.println("Motors not armed - ignoring command");
-        }
-        Serial.println("=== END MOTOR 3 CONTROL ===");
-        server.send(200, "text/plain", "OK"); });
-
-    server.on("/api/motor/4", HTTP_POST, []()
-              { 
-        if (rejectDuringHoverTest()) {
-            return;
-        }
-        Serial.println("=== MOTOR 4 CONTROL REQUEST ===");
-        if (!server.hasArg("pwm")) {
-            server.send(400, "text/plain", "Missing PWM parameter");
-            return;
-        }
-        
-        String pwmStr = server.arg("pwm");
-        Serial.printf("Received PWM string: %s\n", pwmStr.c_str());
-        
-        int pwm = pwmStr.toInt();
-        Serial.printf("Parsed PWM value: %d\n", pwm);
-        
-        pwm = constrain(pwm, 1000, 2000);
-        Serial.printf("Constrained PWM: %d us\n", pwm);
-        Serial.printf("Motors armed status: %s\n", motorControl.motors_armed ? "TRUE" : "FALSE");
-        
-        if (motorControl.motors_armed) {
-            Serial.println("Writing to ESC4...");
-            esc4.writeMicroseconds(pwm);
-            motorControl.esc4_pwm = pwm;
-            Serial.printf("Motor 4 updated to %d us\n", pwm);
-        } else {
-            Serial.println("Motors not armed - ignoring command");
-        }
-        Serial.println("=== END MOTOR 4 CONTROL ===");
-        server.send(200, "text/plain", "OK"); });
-
-    // Motor arm/disarm
-    server.on("/api/motors/arm", HTTP_POST, []()
-              {
-        if (rejectDuringHoverTest()) {
-            return;
-        }
-        Serial.println("=== MOTOR ARM REQUEST ===");
-        Serial.println("Setting motors to armed state...");
-        
-        // First ensure all motors are at minimum
-        esc1.writeMicroseconds(1000);
-        delay(10);
-        esc2.writeMicroseconds(1000);
-        delay(10);
-        esc3.writeMicroseconds(1000);
-        delay(10);
-        esc4.writeMicroseconds(1000);
-        delay(10);
-        
+        setAllMotorPwm(MOTOR_MIN_PWM, 10);
         motorControl.motors_armed = true;
-        motorControl.esc1_pwm = 1000;
-        motorControl.esc2_pwm = 1000;
-        motorControl.esc3_pwm = 1000;
-        motorControl.esc4_pwm = 1000;
-        motorControl.master_pwm = 1000;
-        
-        Serial.printf("Motors ARMED - Status: %s\n", motorControl.motors_armed ? "TRUE" : "FALSE");
-        Serial.println("=== END MOTOR ARM ===");
-        server.send(200, "text/plain", "Motors Armed"); });
+        Serial.println("Motors armed");
+        server.send(200, "text/plain", "Motors Armed");
+    });
 
-    server.on("/api/motors/disarm", HTTP_POST, []()
-              {
-        Serial.println("=== MOTOR DISARM REQUEST ===");
-        
-        hoverTest.active = false;
-        motorControl.motors_armed = false;
-        
-        esc1.writeMicroseconds(1000);
-        delay(10);
-        esc2.writeMicroseconds(1000);
-        delay(10);
-        esc3.writeMicroseconds(1000);
-        delay(10);
-        esc4.writeMicroseconds(1000);
-        delay(10);
-        
-        motorControl.esc1_pwm = 1000;
-        motorControl.esc2_pwm = 1000;
-        motorControl.esc3_pwm = 1000;
-        motorControl.esc4_pwm = 1000;
-        motorControl.master_pwm = 1000;
-        
-        Serial.printf("Motors DISARMED - Status: %s\n", motorControl.motors_armed ? "TRUE" : "FALSE");
-        Serial.println("=== END MOTOR DISARM ===");
-        server.send(200, "text/plain", "Motors Disarmed"); });
+    server.on("/api/motors/disarm", HTTP_POST, []() {
+        disarmMotors();
+        Serial.println("Motors disarmed");
+        server.send(200, "text/plain", "Motors Disarmed");
+    });
 
     // Component test endpoints
     server.on("/api/test/led/red", HTTP_POST, []()
@@ -1733,10 +1600,7 @@ void calibrateESCs()
     Serial.println("Starting ESC calibration...");
 
     // Send max throttle
-    esc1.writeMicroseconds(2000);
-    esc2.writeMicroseconds(2000);
-    esc3.writeMicroseconds(2000);
-    esc4.writeMicroseconds(2000);
+    setAllMotorPwm(MOTOR_MAX_PWM);
 
     digitalWrite(LED_R1_PIN, HIGH);
     digitalWrite(LED_G1_PIN, HIGH);
@@ -1745,10 +1609,7 @@ void calibrateESCs()
     delay(3000); // Wait 3 seconds
 
     // Send min throttle
-    esc1.writeMicroseconds(1000);
-    esc2.writeMicroseconds(1000);
-    esc3.writeMicroseconds(1000);
-    esc4.writeMicroseconds(1000);
+    setAllMotorPwm(MOTOR_MIN_PWM);
 
     digitalWrite(LED_R1_PIN, LOW);
     digitalWrite(LED_G1_PIN, HIGH);
@@ -1757,41 +1618,19 @@ void calibrateESCs()
     Serial.println("ESC calibration complete");
 }
 
-void setHoverTestPwm(int pwm)
-{
-    esc1.writeMicroseconds(pwm);
-    esc2.writeMicroseconds(pwm);
-    esc3.writeMicroseconds(pwm);
-    esc4.writeMicroseconds(pwm);
-    motorControl.esc1_pwm = pwm;
-    motorControl.esc2_pwm = pwm;
-    motorControl.esc3_pwm = pwm;
-    motorControl.esc4_pwm = pwm;
-    motorControl.master_pwm = pwm;
-}
-
 void startHoverThrottleTest()
 {
     hoverTest.active = true;
-    hoverTest.pwm = HOVER_TEST_MIN_PWM;
+    hoverTest.pwm = MOTOR_MIN_PWM;
     hoverTest.lastStep = millis();
-    setHoverTestPwm(hoverTest.pwm);
+    setAllMotorPwm(hoverTest.pwm);
     Serial.println("Starting hover throttle test");
 }
 
-void updateHoverThrottleTest(bool connected)
+void updateHoverThrottleTest()
 {
     if (!hoverTest.active)
     {
-        return;
-    }
-
-    if (!connected || !motorControl.motors_armed)
-    {
-        hoverTest.active = false;
-        motorControl.motors_armed = false;
-        setHoverTestPwm(HOVER_TEST_MIN_PWM);
-        Serial.println("Hover throttle test canceled");
         return;
     }
 
@@ -1804,14 +1643,14 @@ void updateHoverThrottleTest(bool connected)
     if (hoverTest.pwm >= HOVER_TEST_MAX_PWM)
     {
         hoverTest.active = false;
-        setHoverTestPwm(HOVER_TEST_MIN_PWM);
+        setAllMotorPwm(MOTOR_MIN_PWM);
         Serial.println("Hover throttle test complete");
         return;
     }
 
     hoverTest.pwm += HOVER_TEST_PWM_STEP;
     hoverTest.lastStep = now;
-    setHoverTestPwm(hoverTest.pwm);
+    setAllMotorPwm(hoverTest.pwm);
     Serial.printf("Testing PWM: %d\n", hoverTest.pwm);
 }
 
