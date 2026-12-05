@@ -14,10 +14,18 @@
 #include <Adafruit_AHTX0.h>
 #include <Adafruit_Sensor.h>
 #include <VL53L0X.h>
+#include <cmath>
 
-// WiFi Credentials
-const char *ssid = "YourWiFiName";     // Change this to your WiFi name
-const char *password = "YourPassword"; // Change this to your WiFi password
+#if __has_include("dashboard_secrets.h")
+#include "dashboard_secrets.h"
+#endif
+
+#ifndef DASHBOARD_WIFI_SSID
+#define DASHBOARD_WIFI_SSID ""
+#endif
+#ifndef DASHBOARD_WIFI_PASSWORD
+#define DASHBOARD_WIFI_PASSWORD ""
+#endif
 
 // Web Server
 WebServer server(80);
@@ -139,6 +147,19 @@ struct MotorControl
 };
 MotorControl motorControl;
 
+constexpr int HOVER_TEST_MIN_PWM = 1000;
+constexpr int HOVER_TEST_MAX_PWM = 1500;
+constexpr int HOVER_TEST_PWM_STEP = 10;
+constexpr unsigned long HOVER_TEST_STEP_MS = 500;
+
+struct HoverThrottleTest
+{
+    bool active = false;
+    unsigned long lastStep = 0;
+    int pwm = HOVER_TEST_MIN_PWM;
+};
+HoverThrottleTest hoverTest;
+
 // Calibration Data Storage
 struct CalibrationData
 {
@@ -185,7 +206,7 @@ const char *dashboard_html = R"rawliteral(
         input[type="range"] { width: 100%; }
         .motor-control { display: grid; grid-template-columns: repeat(2, 1fr); gap: 15px; }
         .master-control { grid-column: 1 / -1; background: #fff3cd; padding: 15px; border-radius: 8px; margin-bottom: 20px; }
-        .log { background: #000; color: #0f0; padding: 10px; height: 200px; overflow-y: auto; font-family: monospace; }
+        .log { background: #000; color: #0f0; padding: 10px; height: 200px; overflow-y: auto; font-family: monospace; white-space: pre-wrap; }
         #chart { width: 100%; height: 300px; }
     </style>
 </head>
@@ -281,12 +302,7 @@ const char *dashboard_html = R"rawliteral(
                 </div>
                 <div>
                     <h3>System Tests</h3>
-                    <button class="btn-primary" onclick="testComponent('battery', 'test')">Test Battery</button>
-                </div>
-                <div>
-                    <h3>NRF24 Test</h3>
-                    <button class="btn-primary" onclick="testComponent('nrf24', 'test')">Test Range</button>
-                    <button class="btn-primary" onclick="testComponent('nrf24', 'scan')">Scan Channels</button>
+                    <button class="btn-primary" onclick="testComponent('battery')">Test Battery</button>
                 </div>
             </div>
         </div>
@@ -317,29 +333,39 @@ const char *dashboard_html = R"rawliteral(
         <!-- Data Logging -->
         <div class="card">
             <h2>System Log</h2>
-            <div class="log" id="systemLog">System initialized...\n</div>
+            <div class="log" id="systemLog">System initialized...
+</div>
             <button class="btn-primary" onclick="clearLog()">Clear Log</button>
             <button class="btn-success" onclick="downloadLog()">Download Log</button>
         </div>
     </div>
 
     <script>
-        // Update data every 500ms
-        setInterval(updateData, 500);
-        
         // Throttle motor updates to prevent flooding
         let motorUpdateTimeout = null;
         let masterUpdateTimeout = null;
-        
-        function updateData() {
-            fetch('/api/data')
-                .then(response => response.json())
-                .then(data => {
-                    updateComponentStatus(data.status);
-                    updateSensorData(data.sensors);
-                })
-                .catch(error => log('Error fetching data: ' + error));
+
+        function checkResponse(response) {
+            if (!response.ok) {
+                throw new Error('HTTP ' + response.status);
+            }
+            return response;
         }
+
+        async function updateData() {
+            try {
+                const response = checkResponse(await fetch('/api/data'));
+                const data = await response.json();
+                updateComponentStatus(data.status);
+                updateSensorData(data.sensors);
+            } catch (error) {
+                log('Error fetching data: ' + error);
+            } finally {
+                setTimeout(updateData, 500);
+            }
+        }
+
+        updateData();
         
         function updateComponentStatus(status) {
             const container = document.getElementById('componentStatus');
@@ -353,46 +379,57 @@ const char *dashboard_html = R"rawliteral(
             });
         }
         
+        function formatReading(value, digits = 0) {
+            return Number.isFinite(value) ? value.toFixed(digits) : 'Unavailable';
+        }
+
+        function formatDistance(value) {
+            return Number.isFinite(value) && value >= 0 ? value + ' mm' : 'Unavailable';
+        }
+
         function updateSensorData(sensors) {
             const container = document.getElementById('sensorData');
             
             // Determine battery status class
             let batteryClass = 'sensor-value';
-            if (sensors.battery_percentage >= 60) {
-                batteryClass += ' battery-good';
-            } else if (sensors.battery_percentage >= 30) {
-                batteryClass += ' battery-medium';
-            } else if (sensors.battery_percentage >= 15) {
-                batteryClass += ' battery-low';
-            } else {
-                batteryClass += ' battery-critical';
+            const batteryPercentage = sensors.battery_percentage;
+            if (Number.isFinite(batteryPercentage)) {
+                if (batteryPercentage >= 60) {
+                    batteryClass += ' battery-good';
+                } else if (batteryPercentage >= 30) {
+                    batteryClass += ' battery-medium';
+                } else if (batteryPercentage >= 15) {
+                    batteryClass += ' battery-low';
+                } else {
+                    batteryClass += ' battery-critical';
+                }
             }
             
             container.innerHTML = `
-                <div class="sensor-value">GPS: ${sensors.latitude.toFixed(6)}°, ${sensors.longitude.toFixed(6)}°</div>
-                <div class="sensor-value">GPS Altitude: ${sensors.gps_altitude.toFixed(2)} m</div>
-                <div class="sensor-value">Baro Altitude: ${sensors.baro_altitude.toFixed(2)} m</div>
-                <div class="sensor-value">Combined Altitude: ${sensors.altitude.toFixed(2)} m</div>
-                <div class="sensor-value">Satellites: ${sensors.satellites}</div>
-                <div class="sensor-value">BME280 Temp: ${sensors.temperature.toFixed(2)}°C</div>
-                <div class="sensor-value">BME280 Humidity: ${sensors.humidity.toFixed(1)}%</div>
-                <div class="sensor-value">Pressure: ${sensors.pressure.toFixed(2)} hPa</div>
-                <div class="sensor-value">AHT21 Temp: ${sensors.aht21_temperature.toFixed(2)}°C</div>
-                <div class="sensor-value">AHT21 Humidity: ${sensors.aht21_humidity.toFixed(1)}%</div>
-                <div class="sensor-value">Accel: X:${sensors.ax.toFixed(2)} Y:${sensors.ay.toFixed(2)} Z:${sensors.az.toFixed(2)}</div>
-                <div class="sensor-value">Gyro: X:${sensors.gx.toFixed(2)} Y:${sensors.gy.toFixed(2)} Z:${sensors.gz.toFixed(2)}</div>
-                <div class="sensor-value">UV Index: ${sensors.uv.toFixed(2)}</div>
-                <div class="sensor-value">Light: ${sensors.lux.toFixed(0)} lux</div>
-                <div class="sensor-value">ENS160 TVOC: ${sensors.tvoc.toFixed(0)} ppb</div>
-                <div class="sensor-value">ENS160 CO2: ${sensors.co2.toFixed(0)} ppm</div>
-                <div class="sensor-value">Air Quality Index: ${sensors.aqi.toFixed(1)}</div>
-                <div class="sensor-value">ToF Front: ${sensors.tof_front_distance >= 0 ? sensors.tof_front_distance + ' mm' : 'Error'}</div>
-                <div class="sensor-value">ToF Right: ${sensors.tof_right_distance >= 0 ? sensors.tof_right_distance + ' mm' : 'Error'}</div>
-                <div class="sensor-value">ToF Back: ${sensors.tof_back_distance >= 0 ? sensors.tof_back_distance + ' mm' : 'Error'}</div>
-                <div class="sensor-value">ToF Left: ${sensors.tof_left_distance >= 0 ? sensors.tof_left_distance + ' mm' : 'Error'}</div>
-                <div class="sensor-value">System Voltage: ${sensors.voltage.toFixed(2)} V</div>
-                <div class="${batteryClass}">🔋 Battery: ${sensors.battery_voltage.toFixed(2)} V (${sensors.battery_percentage.toFixed(1)}%)</div>
-                <div class="sensor-value">WiFi RSSI: ${sensors.rssi} dBm</div>
+                <div class="sensor-value">GPS: ${formatReading(sensors.latitude, 6)}°, ${formatReading(sensors.longitude, 6)}°</div>
+                <div class="sensor-value">GPS Altitude: ${formatReading(sensors.gps_altitude, 2)} m</div>
+                <div class="sensor-value">Baro Altitude: ${formatReading(sensors.baro_altitude, 2)} m</div>
+                <div class="sensor-value">Combined Altitude: ${formatReading(sensors.altitude, 2)} m</div>
+                <div class="sensor-value">Satellites: ${formatReading(sensors.satellites)}</div>
+                <div class="sensor-value">BME280 Temp: ${formatReading(sensors.temperature, 2)}°C</div>
+                <div class="sensor-value">BME280 Humidity: ${formatReading(sensors.humidity, 1)}%</div>
+                <div class="sensor-value">Pressure: ${formatReading(sensors.pressure, 2)} hPa</div>
+                <div class="sensor-value">AHT21 Temp: ${formatReading(sensors.aht21_temperature, 2)}°C</div>
+                <div class="sensor-value">AHT21 Humidity: ${formatReading(sensors.aht21_humidity, 1)}%</div>
+                <div class="sensor-value">Accel: X:${formatReading(sensors.ax, 2)} Y:${formatReading(sensors.ay, 2)} Z:${formatReading(sensors.az, 2)}</div>
+                <div class="sensor-value">Gyro: X:${formatReading(sensors.gx, 2)} Y:${formatReading(sensors.gy, 2)} Z:${formatReading(sensors.gz, 2)}</div>
+                <div class="sensor-value">UV Index: ${formatReading(sensors.uv, 2)}</div>
+                <div class="sensor-value">Light: ${formatReading(sensors.lux, 0)} lux</div>
+                <div class="sensor-value">ENS160 TVOC: ${formatReading(sensors.tvoc, 0)} ppb</div>
+                <div class="sensor-value">ENS160 CO2: ${formatReading(sensors.co2, 0)} ppm</div>
+                <div class="sensor-value">Air Quality Index: ${formatReading(sensors.aqi, 1)}</div>
+                <div class="sensor-value">ToF Front: ${formatDistance(sensors.tof_front_distance)}</div>
+                <div class="sensor-value">ToF Right: ${formatDistance(sensors.tof_right_distance)}</div>
+                <div class="sensor-value">ToF Back: ${formatDistance(sensors.tof_back_distance)}</div>
+                <div class="sensor-value">ToF Left: ${formatDistance(sensors.tof_left_distance)}</div>
+                <div class="sensor-value">System Voltage: ${formatReading(sensors.voltage, 2)} V</div>
+                <div class="${batteryClass}">🔋 Battery: ${formatReading(sensors.battery_voltage, 2)} V (${formatReading(sensors.battery_percentage, 1)}%)</div>
+                <div class="sensor-value">WiFi RSSI: ${formatReading(sensors.rssi)} dBm</div>
             `;
         }
         
@@ -467,12 +504,14 @@ const char *dashboard_html = R"rawliteral(
         
         function armMotors() {
             fetch('/api/motors/arm', { method: 'POST' })
+                .then(checkResponse)
                 .then(() => log('Motors ARMED'))
                 .catch(error => log('Error arming motors: ' + error));
         }
         
         function disarmMotors() {
             fetch('/api/motors/disarm', { method: 'POST' })
+                .then(checkResponse)
                 .then(() => log('Motors DISARMED'))
                 .catch(error => log('Error disarming motors: ' + error));
         }
@@ -480,6 +519,7 @@ const char *dashboard_html = R"rawliteral(
         function calibrateESCs() {
             if(confirm('This will run ESC calibration sequence. Make sure propellers are OFF!')) {
                 fetch('/api/calibrate/esc', { method: 'POST' })
+                    .then(checkResponse)
                     .then(() => log('ESC calibration started'))
                     .catch(error => log('Error starting calibration: ' + error));
             }
@@ -488,34 +528,40 @@ const char *dashboard_html = R"rawliteral(
         function findHoverThrottle() {
             if(confirm('This will gradually increase throttle to find hover point. Ensure drone is secured!')) {
                 fetch('/api/calibrate/hover', { method: 'POST' })
-                    .then(() => log('Hover throttle test started'))
+                    .then(checkResponse)
+                    .then(response => response.text())
+                    .then(log)
                     .catch(error => log('Error starting hover test: ' + error));
             }
         }
         
         function testComponent(component, action) {
-            fetch(`/api/test/${component}/${action}`, { method: 'POST' })
-                .then(() => log(`Testing ${component}: ${action}`))
+            const path = action ? `${component}/${action}` : component;
+            fetch(`/api/test/${path}`, { method: 'POST' })
+                .then(checkResponse)
+                .then(response => response.text())
+                .then(log)
                 .catch(error => log(`Error testing ${component}: ` + error));
         }
         
         function calibrateComponent(component) {
             fetch(`/api/calibrate/${component}`, { method: 'POST' })
+                .then(checkResponse)
                 .then(() => log(`Calibrating ${component}...`))
                 .catch(error => log(`Error calibrating ${component}: ` + error));
         }
         
         function saveCalibration() {
             const data = {
-                esc_min: document.getElementById('esc_min').value,
-                esc_max: document.getElementById('esc_max').value,
-                hover_throttle: document.getElementById('hover_throttle').value,
-                gyro_x: document.getElementById('gyro_x').value,
-                gyro_y: document.getElementById('gyro_y').value,
-                gyro_z: document.getElementById('gyro_z').value,
-                accel_x: document.getElementById('accel_x').value,
-                accel_y: document.getElementById('accel_y').value,
-                accel_z: document.getElementById('accel_z').value
+                esc_min: document.getElementById('esc_min').valueAsNumber,
+                esc_max: document.getElementById('esc_max').valueAsNumber,
+                hover_throttle: document.getElementById('hover_throttle').valueAsNumber,
+                gyro_x: document.getElementById('gyro_x').valueAsNumber,
+                gyro_y: document.getElementById('gyro_y').valueAsNumber,
+                gyro_z: document.getElementById('gyro_z').valueAsNumber,
+                accel_x: document.getElementById('accel_x').valueAsNumber,
+                accel_y: document.getElementById('accel_y').valueAsNumber,
+                accel_z: document.getElementById('accel_z').valueAsNumber
             };
             
             fetch('/api/calibration/save', {
@@ -523,23 +569,25 @@ const char *dashboard_html = R"rawliteral(
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(data)
             })
-            .then(() => log('Calibration data saved'))
+            .then(checkResponse)
+            .then(response => response.text())
+            .then(log)
             .catch(error => log('Error saving calibration: ' + error));
         }
         
         function log(message) {
             const logDiv = document.getElementById('systemLog');
             const timestamp = new Date().toLocaleTimeString();
-            logDiv.innerHTML += `[${timestamp}] ${message}\n`;
+            logDiv.append(`[${timestamp}] ${message}\n`);
             logDiv.scrollTop = logDiv.scrollHeight;
         }
         
         function clearLog() {
-            document.getElementById('systemLog').innerHTML = '';
+            document.getElementById('systemLog').textContent = '';
         }
         
         function downloadLog() {
-            const logContent = document.getElementById('systemLog').innerHTML;
+            const logContent = document.getElementById('systemLog').textContent;
             const blob = new Blob([logContent], { type: 'text/plain' });
             const url = window.URL.createObjectURL(blob);
             const a = document.createElement('a');
@@ -553,6 +601,21 @@ const char *dashboard_html = R"rawliteral(
 </html>
 )rawliteral";
 
+void initializePins();
+void initializeComponents();
+void connectWiFi();
+void setupWebServer();
+void updateSensorReadings();
+void updateToFSensors();
+void calibrateESCs();
+void startHoverThrottleTest();
+void updateHoverThrottleTest(bool connected);
+void calibrateMPU6050();
+void calibrateENS160();
+void calibrateBME280Altitude();
+float readBatteryVoltage();
+float batteryVoltageToPercentage(float voltage);
+
 void setup()
 {
     Serial.begin(115200);
@@ -564,15 +627,14 @@ void setup()
     // Initialize components
     initializeComponents();
 
-    // Connect to WiFi
+    if (DASHBOARD_WIFI_SSID[0] == '\0')
+    {
+        Serial.println("Set DASHBOARD_WIFI_SSID to configure the dashboard network.");
+        return;
+    }
+
     connectWiFi();
-
-    // Setup web server routes
     setupWebServer();
-
-    Serial.println("Web Dashboard ready!");
-    Serial.print("Access dashboard at: http://");
-    Serial.println(WiFi.localIP());
 }
 
 void loop()
@@ -580,7 +642,12 @@ void loop()
     static unsigned long lastPrint = 0;
 
     // Handle web server frequently
-    server.handleClient();
+    status.wifi = WiFi.status() == WL_CONNECTED;
+    if (status.wifi)
+    {
+        server.handleClient();
+    }
+    updateHoverThrottleTest(status.wifi);
 
     // Update sensors less frequently
     updateSensorReadings();
@@ -591,7 +658,7 @@ void loop()
         lastPrint = millis();
         Serial.printf("System running - Free heap: %d bytes\n", ESP.getFreeHeap());
         Serial.printf("Motors armed: %s\n", motorControl.motors_armed ? "YES" : "NO");
-        Serial.printf("WiFi status: %s\n", WiFi.status() == WL_CONNECTED ? "Connected" : "Disconnected");
+        Serial.printf("WiFi status: %s\n", status.wifi ? "Connected" : "Disconnected");
         Serial.printf("Battery: %.2fV (%.1f%%)\n", sensorData.battery_voltage, sensorData.battery_percentage);
 
         // Battery warnings
@@ -930,7 +997,7 @@ void initializeComponents()
 
 void connectWiFi()
 {
-    WiFi.begin(ssid, password);
+    WiFi.begin(DASHBOARD_WIFI_SSID, DASHBOARD_WIFI_PASSWORD);
     Serial.print("Connecting to WiFi");
 
     int attempts = 0;
@@ -955,6 +1022,17 @@ void connectWiFi()
     }
 }
 
+bool rejectDuringHoverTest()
+{
+    if (!hoverTest.active)
+    {
+        return false;
+    }
+
+    server.send(409, "text/plain", "Disarm the motors to stop the hover test first");
+    return true;
+}
+
 void setupWebServer()
 {
     // Serve dashboard
@@ -964,10 +1042,10 @@ void setupWebServer()
     // API endpoint for sensor data
     server.on("/api/data", HTTP_GET, []()
               {
-        StaticJsonDocument<2048> doc; // Increased size for all data
+        JsonDocument doc;
         
         // Component status
-        JsonObject statusObj = doc.createNestedObject("status");
+        JsonObject statusObj = doc["status"].to<JsonObject>();
         statusObj["wifi"] = status.wifi;
         statusObj["nrf24"] = status.nrf24;
         statusObj["mpu6050"] = status.mpu6050;
@@ -984,7 +1062,7 @@ void setupWebServer()
         statusObj["tof_left"] = status.tof_left;
         
         // Sensor data
-        JsonObject sensorsObj = doc.createNestedObject("sensors");
+        JsonObject sensorsObj = doc["sensors"].to<JsonObject>();
         sensorsObj["latitude"] = sensorData.latitude;
         sensorsObj["longitude"] = sensorData.longitude;
         sensorsObj["gps_altitude"] = sensorData.gps_altitude;
@@ -1017,7 +1095,7 @@ void setupWebServer()
         sensorsObj["rssi"] = sensorData.rssi;
         
         String response;
-        if (serializeJson(doc, response) == 0) {
+        if (doc.overflowed() || serializeJson(doc, response) == 0) {
             Serial.println("ERROR: Failed to serialize JSON");
             server.send(500, "text/plain", "JSON serialization failed");
             return;
@@ -1028,6 +1106,9 @@ void setupWebServer()
     // Motor control endpoints with explicit pattern matching
     server.on("/api/motor/master", HTTP_POST, []()
               { 
+        if (rejectDuringHoverTest()) {
+            return;
+        }
         Serial.println("=== MASTER MOTOR CONTROL REQUEST ===");
         if (!server.hasArg("pwm")) {
             server.send(400, "text/plain", "Missing PWM parameter");
@@ -1069,6 +1150,9 @@ void setupWebServer()
 
     server.on("/api/motor/1", HTTP_POST, []()
               { 
+        if (rejectDuringHoverTest()) {
+            return;
+        }
         Serial.println("=== MOTOR 1 CONTROL REQUEST ===");
         if (!server.hasArg("pwm")) {
             server.send(400, "text/plain", "Missing PWM parameter");
@@ -1098,6 +1182,9 @@ void setupWebServer()
 
     server.on("/api/motor/2", HTTP_POST, []()
               { 
+        if (rejectDuringHoverTest()) {
+            return;
+        }
         Serial.println("=== MOTOR 2 CONTROL REQUEST ===");
         if (!server.hasArg("pwm")) {
             server.send(400, "text/plain", "Missing PWM parameter");
@@ -1127,6 +1214,9 @@ void setupWebServer()
 
     server.on("/api/motor/3", HTTP_POST, []()
               { 
+        if (rejectDuringHoverTest()) {
+            return;
+        }
         Serial.println("=== MOTOR 3 CONTROL REQUEST ===");
         if (!server.hasArg("pwm")) {
             server.send(400, "text/plain", "Missing PWM parameter");
@@ -1156,6 +1246,9 @@ void setupWebServer()
 
     server.on("/api/motor/4", HTTP_POST, []()
               { 
+        if (rejectDuringHoverTest()) {
+            return;
+        }
         Serial.println("=== MOTOR 4 CONTROL REQUEST ===");
         if (!server.hasArg("pwm")) {
             server.send(400, "text/plain", "Missing PWM parameter");
@@ -1186,6 +1279,9 @@ void setupWebServer()
     // Motor arm/disarm
     server.on("/api/motors/arm", HTTP_POST, []()
               {
+        if (rejectDuringHoverTest()) {
+            return;
+        }
         Serial.println("=== MOTOR ARM REQUEST ===");
         Serial.println("Setting motors to armed state...");
         
@@ -1214,6 +1310,7 @@ void setupWebServer()
               {
         Serial.println("=== MOTOR DISARM REQUEST ===");
         
+        hoverTest.active = false;
         motorControl.motors_armed = false;
         
         esc1.writeMicroseconds(1000);
@@ -1266,6 +1363,9 @@ void setupWebServer()
 
     server.on("/api/test/buzzer/short", HTTP_POST, []()
               {
+        if (rejectDuringHoverTest()) {
+            return;
+        }
         Serial.println("Buzzer short beep test");
         digitalWrite(BUZZER_PIN, HIGH);
         delay(200);
@@ -1275,6 +1375,9 @@ void setupWebServer()
 
     server.on("/api/test/buzzer/long", HTTP_POST, []()
               {
+        if (rejectDuringHoverTest()) {
+            return;
+        }
         Serial.println("Buzzer long beep test");
         digitalWrite(BUZZER_PIN, HIGH);
         delay(1000);
@@ -1285,26 +1388,45 @@ void setupWebServer()
     // Calibration endpoints
     server.on("/api/calibrate/esc", HTTP_POST, []()
               {
+        if (rejectDuringHoverTest()) {
+            return;
+        }
         calibrateESCs();
         server.send(200, "text/plain", "ESC calibration started"); });
 
     server.on("/api/calibrate/hover", HTTP_POST, []()
               {
-        findHoverThrottle();
+        if (rejectDuringHoverTest()) {
+            return;
+        }
+        if (!motorControl.motors_armed) {
+            server.send(409, "text/plain", "Arm the motors before starting the hover test");
+            return;
+        }
+        startHoverThrottleTest();
         server.send(200, "text/plain", "Hover throttle test started"); });
 
     server.on("/api/calibrate/mpu6050", HTTP_POST, []()
               {
+        if (rejectDuringHoverTest()) {
+            return;
+        }
         calibrateMPU6050();
         server.send(200, "text/plain", "MPU6050 calibration started"); });
 
     server.on("/api/calibrate/bme280", HTTP_POST, []()
               {
+        if (rejectDuringHoverTest()) {
+            return;
+        }
         calibrateBME280Altitude();
         server.send(200, "text/plain", "BME280 altitude calibrated"); });
 
     server.on("/api/calibrate/ens160", HTTP_POST, []()
               {
+        if (rejectDuringHoverTest()) {
+            return;
+        }
         calibrateENS160();
         server.send(200, "text/plain", "ENS160 calibration started"); });
 
@@ -1317,27 +1439,45 @@ void setupWebServer()
         String result = "Battery: " + String(battery_v, 2) + "V (" + String(battery_p, 1) + "%)";
         server.send(200, "text/plain", result); });
 
-    server.on("/api/calibration/save", HTTP_POST, []()
-              {
-        if (server.hasArg("plain")) {
-            StaticJsonDocument<512> doc;
-            deserializeJson(doc, server.arg("plain"));
-            
-            calibration.esc_min = doc["esc_min"];
-            calibration.esc_max = doc["esc_max"];
-            calibration.hover_throttle = doc["hover_throttle"];
-            calibration.gyro_offset_x = doc["gyro_x"];
-            calibration.gyro_offset_y = doc["gyro_y"];
-            calibration.gyro_offset_z = doc["gyro_z"];
-            calibration.accel_offset_x = doc["accel_x"];
-            calibration.accel_offset_y = doc["accel_y"];
-            calibration.accel_offset_z = doc["accel_z"];
-            
-            Serial.println("Calibration data saved");
-            server.send(200, "text/plain", "Calibration saved");
-        } else {
+    server.on("/api/calibration/save", HTTP_POST, []() {
+        if (!server.hasArg("plain")) {
             server.send(400, "text/plain", "No data received");
-        } });
+            return;
+        }
+
+        JsonDocument doc;
+        const auto error = deserializeJson(doc, server.arg("plain"));
+        if (error || !doc.is<JsonObject>()) {
+            server.send(400, "text/plain", "Invalid calibration JSON");
+            return;
+        }
+
+        CalibrationData next;
+        next.esc_min = doc["esc_min"] | 0;
+        next.esc_max = doc["esc_max"] | 0;
+        next.hover_throttle = doc["hover_throttle"] | 0;
+        next.gyro_offset_x = doc["gyro_x"] | NAN;
+        next.gyro_offset_y = doc["gyro_y"] | NAN;
+        next.gyro_offset_z = doc["gyro_z"] | NAN;
+        next.accel_offset_x = doc["accel_x"] | NAN;
+        next.accel_offset_y = doc["accel_y"] | NAN;
+        next.accel_offset_z = doc["accel_z"] | NAN;
+
+        if (next.esc_min < 800 || next.esc_min > 1200 ||
+            next.esc_max < 1800 || next.esc_max > 2200 ||
+            next.hover_throttle < 1000 || next.hover_throttle > 1600 ||
+            next.hover_throttle < next.esc_min ||
+            !std::isfinite(next.gyro_offset_x) || !std::isfinite(next.gyro_offset_y) ||
+            !std::isfinite(next.gyro_offset_z) || !std::isfinite(next.accel_offset_x) ||
+            !std::isfinite(next.accel_offset_y) || !std::isfinite(next.accel_offset_z)) {
+            server.send(400, "text/plain", "Invalid calibration values");
+            return;
+        }
+
+        calibration = next;
+        Serial.println("Calibration updated for this session");
+        server.send(200, "text/plain", "Calibration updated for this session");
+    });
 
     server.begin();
     Serial.println("Web server started");
@@ -1617,38 +1757,62 @@ void calibrateESCs()
     Serial.println("ESC calibration complete");
 }
 
-void findHoverThrottle()
+void setHoverTestPwm(int pwm)
 {
-    Serial.println("Starting hover throttle test...");
+    esc1.writeMicroseconds(pwm);
+    esc2.writeMicroseconds(pwm);
+    esc3.writeMicroseconds(pwm);
+    esc4.writeMicroseconds(pwm);
+    motorControl.esc1_pwm = pwm;
+    motorControl.esc2_pwm = pwm;
+    motorControl.esc3_pwm = pwm;
+    motorControl.esc4_pwm = pwm;
+    motorControl.master_pwm = pwm;
+}
 
-    if (!motorControl.motors_armed)
+void startHoverThrottleTest()
+{
+    hoverTest.active = true;
+    hoverTest.pwm = HOVER_TEST_MIN_PWM;
+    hoverTest.lastStep = millis();
+    setHoverTestPwm(hoverTest.pwm);
+    Serial.println("Starting hover throttle test");
+}
+
+void updateHoverThrottleTest(bool connected)
+{
+    if (!hoverTest.active)
     {
-        Serial.println("Motors must be armed first!");
         return;
     }
 
-    // Gradually increase throttle
-    for (int pwm = 1000; pwm <= 1500; pwm += 10)
+    if (!connected || !motorControl.motors_armed)
     {
-        esc1.writeMicroseconds(pwm);
-        esc2.writeMicroseconds(pwm);
-        esc3.writeMicroseconds(pwm);
-        esc4.writeMicroseconds(pwm);
-
-        Serial.printf("Testing PWM: %d\n", pwm);
-        delay(500);
-
-        // Check for user abort
-        server.handleClient();
+        hoverTest.active = false;
+        motorControl.motors_armed = false;
+        setHoverTestPwm(HOVER_TEST_MIN_PWM);
+        Serial.println("Hover throttle test canceled");
+        return;
     }
 
-    // Return to minimum
-    esc1.writeMicroseconds(1000);
-    esc2.writeMicroseconds(1000);
-    esc3.writeMicroseconds(1000);
-    esc4.writeMicroseconds(1000);
+    const unsigned long now = millis();
+    if (now - hoverTest.lastStep < HOVER_TEST_STEP_MS)
+    {
+        return;
+    }
 
-    Serial.println("Hover throttle test complete");
+    if (hoverTest.pwm >= HOVER_TEST_MAX_PWM)
+    {
+        hoverTest.active = false;
+        setHoverTestPwm(HOVER_TEST_MIN_PWM);
+        Serial.println("Hover throttle test complete");
+        return;
+    }
+
+    hoverTest.pwm += HOVER_TEST_PWM_STEP;
+    hoverTest.lastStep = now;
+    setHoverTestPwm(hoverTest.pwm);
+    Serial.printf("Testing PWM: %d\n", hoverTest.pwm);
 }
 
 void calibrateMPU6050()
