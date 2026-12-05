@@ -9,11 +9,11 @@
 #include <Firebase_ESP_Client.h>
 
 // Firebase configuration
-#define FIREBASE_HOST "skyforge-4606b-default-rtdb.asia-southeast1.firebasedatabase.app"
+#define FIREBASE_HOST "example.invalid"
 #define FIREBASE_DB_URL "https://" FIREBASE_HOST
-#define FIREBASE_AUTH "HBgETEJwFCsLswgXH2SuzYupJPWhJqWnJdfkFvGO"
-#define WIFI_SSID "Dialog 4G"
-#define WIFI_PASSWORD "0N7NT00ANTQ"
+#define FIREBASE_AUTH ""
+#define WIFI_SSID "your-wifi-ssid"
+#define WIFI_PASSWORD "your-wifi-password"
 
 // Upload frequency configuration (in milliseconds)
 #define FIREBASE_UPLOAD_INTERVAL 1000 // 10 seconds (change this value for testing)

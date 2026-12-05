@@ -31,10 +31,10 @@
 #include <Adafruit_SSD1306.h>
 
 // Firebase configuration
-#define FIREBASE_HOST "https://skyforge-4606b-default-rtdb.asia-southeast1.firebasedatabase.app/"
-#define FIREBASE_AUTH "HBgETEJwFCsLswgXH2SuzYupJPWhJqWnJdfkFvGO"
-#define WIFI_SSID "Dialog 4G"
-#define WIFI_PASSWORD "0N7NT00ANTQ"
+#define FIREBASE_HOST "example.invalid"
+#define FIREBASE_AUTH ""
+#define WIFI_SSID "your-wifi-ssid"
+#define WIFI_PASSWORD "your-wifi-password"
 
 // Upload frequency configuration (in milliseconds)
 #define FIREBASE_UPLOAD_INTERVAL 60000 // 60 seconds (conservative for stability)

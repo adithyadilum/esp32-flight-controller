@@ -22,9 +22,16 @@
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
 
-// WiFi Credentials
-const char *ssid = "Dialog 4G";       // Change this to your WiFi name
-const char *password = "0N7NT00ANTQ"; // Change this to your WiFi password
+#if __has_include("dashboard_secrets.h")
+#include "dashboard_secrets.h"
+#endif
+
+#ifndef DASHBOARD_WIFI_SSID
+#define DASHBOARD_WIFI_SSID ""
+#endif
+#ifndef DASHBOARD_WIFI_PASSWORD
+#define DASHBOARD_WIFI_PASSWORD ""
+#endif
 
 // Web Server
 WebServer server(80);
@@ -807,7 +814,10 @@ void setup()
     connectWiFi();
 
     // Setup web server
-    setupWebServer();
+    if (WiFi.status() == WL_CONNECTED)
+    {
+        setupWebServer();
+    }
 
     // Create FreeRTOS synchronization primitives
     sensorMutex = xSemaphoreCreateMutex();
@@ -985,7 +995,11 @@ void initializePIDControllers()
 
 void connectWiFi()
 {
-    WiFi.begin(ssid, password);
+    if (DASHBOARD_WIFI_SSID[0] == '\0')
+    {
+        return;
+    }
+    WiFi.begin(DASHBOARD_WIFI_SSID, DASHBOARD_WIFI_PASSWORD);
     Serial.print("Connecting to WiFi");
 
     int attempts = 0;

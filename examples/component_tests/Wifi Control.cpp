@@ -6,8 +6,10 @@ const int escPins[4] = {12, 13, 14, 27};
 Servo escs[4];
 int escValues[4] = {1000, 1000, 1000, 1000};  // Initial throttle
 
-const char* ssid = "DroneController";
-const char* password = "12345678";
+// Set a local AP name and a password of at least eight characters before uploading.
+constexpr char ssid[] = "";
+constexpr char password[] = "";
+bool accessPointStarted = false;
 
 WebServer server(80);
 
@@ -64,7 +66,11 @@ void handleSet() {
 
 void setup() {
   Serial.begin(115200);
-  WiFi.softAP(ssid, password);
+  if (ssid[0] == '\0' || sizeof(password) <= 8 || !WiFi.softAP(ssid, password)) {
+    Serial.println("Configure Wi-Fi credentials before running this example.");
+    return;
+  }
+  accessPointStarted = true;
   Serial.print("WiFi AP started. Connect to: ");
   Serial.println(WiFi.softAPIP());
 
@@ -76,5 +82,7 @@ void setup() {
 }
 
 void loop() {
-  server.handleClient();
+  if (accessPointStarted) {
+    server.handleClient();
+  }
 }

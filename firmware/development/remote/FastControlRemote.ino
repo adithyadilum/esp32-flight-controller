@@ -8,12 +8,24 @@
 #include <WiFi.h>
 #include <Firebase_ESP_Client.h>
 
-// Firebase configuration
-#define FIREBASE_HOST "skyforge-4606b-default-rtdb.asia-southeast1.firebasedatabase.app"
-#define FIREBASE_DB_URL "https://" FIREBASE_HOST
-#define FIREBASE_AUTH "HBgETEJwFCsLswgXH2SuzYupJPWhJqWnJdfkFvGO"
-#define WIFI_SSID "Dialog 4G"
-#define WIFI_PASSWORD "0N7NT00ANTQ"
+#if __has_include("remote_secrets.h")
+#include "remote_secrets.h"
+#endif
+
+#ifndef WIFI_SSID
+#define WIFI_SSID ""
+#endif
+#ifndef WIFI_PASSWORD
+#define WIFI_PASSWORD ""
+#endif
+#ifndef FIREBASE_DB_URL
+#define FIREBASE_DB_URL ""
+#endif
+#ifndef FIREBASE_AUTH
+#define FIREBASE_AUTH ""
+#endif
+
+constexpr bool FIREBASE_ENABLED = WIFI_SSID[0] && FIREBASE_DB_URL[0] && FIREBASE_AUTH[0];
 
 // Upload frequency configuration (in milliseconds)
 #define FIREBASE_UPLOAD_INTERVAL 1000 // 1 second (change this value for testing)
@@ -128,8 +140,11 @@ void setup()
     Serial.println("Radio configured successfully!");
 
     // Initialize WiFi and Firebase
-    initializeWiFi();
-    initializeFirebase();
+    if (FIREBASE_ENABLED)
+    {
+        initializeWiFi();
+        initializeFirebase();
+    }
 
     Serial.print("Starting PROVEN control transmission (5Hz) with telemetry and cloud upload every ");
     Serial.print(FIREBASE_UPLOAD_INTERVAL / 1000);
@@ -171,7 +186,7 @@ void loop()
 {
     // Check WiFi connection and reconnect if needed
     static unsigned long lastWiFiCheck = 0;
-    if (millis() - lastWiFiCheck > 30000) // Check every 30 seconds
+    if (FIREBASE_ENABLED && millis() - lastWiFiCheck > 30000) // Check every 30 seconds
     {
         if (WiFi.status() != WL_CONNECTED)
         {

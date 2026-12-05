@@ -25,8 +25,8 @@
 #include "freertos/queue.h"
 
 // WiFi Credentials
-const char *ssid = "Dialog 4G";       // Change this to your WiFi name
-const char *password = "0N7NT00ANTQ"; // Change this to your WiFi password
+const char *ssid = "your-wifi-ssid";       // Change this to your WiFi name
+const char *password = "your-wifi-password"; // Change this to your WiFi password
 
 // Web Server
 WebServer server(80);
