@@ -16,15 +16,13 @@
 #endif
 
 #if defined(WIFI_SSID) && defined(WIFI_PASSWORD) && defined(FIREBASE_DB_URL) && defined(FIREBASE_AUTH)
-#define FIREBASE_ENABLED 1
+#define REMOTE_FIREBASE_ENABLED 1
 #include <atomic>
 #include <ctime>
 #include <WiFi.h>
 #include <Firebase_ESP_Client.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
-#else
-#define FIREBASE_ENABLED 0
 #endif
 
 // OLED Display Configuration - Set to false to completely disable OLED functionality
@@ -103,7 +101,7 @@ unsigned long lastTelemetryActivity = 0;
 bool radioAckReceived = false;
 bool telemetryReceived = false;
 
-#if FIREBASE_ENABLED
+#ifdef REMOTE_FIREBASE_ENABLED
 constexpr bool CLOUD_CONFIGURED =
     WIFI_SSID[0] != '\0' && FIREBASE_DB_URL[0] != '\0' && FIREBASE_AUTH[0] != '\0';
 constexpr unsigned long FIREBASE_UPLOAD_INTERVAL_MS = 5000;
@@ -417,7 +415,7 @@ void updateOLEDDisplay()
         const unsigned long now = millis();
         const bool nrfOk = radioAckReceived && now - lastRFActivity < TELEMETRY_FRESHNESS_MS;
         const bool recvOk = telemetryReceived && now - lastTelemetryActivity < TELEMETRY_FRESHNESS_MS;
-#if FIREBASE_ENABLED
+#ifdef REMOTE_FIREBASE_ENABLED
         const CloudStatus status = cloudStatus.load();
         const bool wifiOk = status != CloudStatus::Offline;
         const bool upOk = status == CloudStatus::Ready;
@@ -755,7 +753,7 @@ void setup()
     Serial.println("✓ Radio configured successfully!");
 
     // Firebase network waits must not delay RF control packets.
-#if FIREBASE_ENABLED
+#ifdef REMOTE_FIREBASE_ENABLED
     if (CLOUD_CONFIGURED)
     {
         cloudSamples = xQueueCreate(1, sizeof(CloudSample));
@@ -984,7 +982,7 @@ void sendControlData()
                 telemetryReceived = true;
                 lastTelemetryActivity = millis();
                 telemetryCount++;
-#if FIREBASE_ENABLED
+#ifdef REMOTE_FIREBASE_ENABLED
                 if (cloudSamples != nullptr)
                 {
                     const CloudSample sample{telemetryData, lastTelemetryActivity, controlData.toggle1 == 1,
@@ -1174,7 +1172,7 @@ void printStatusReport()
     Serial.print(ESP.getFreeHeap());
     Serial.print(" bytes");
 
-#if FIREBASE_ENABLED
+#ifdef REMOTE_FIREBASE_ENABLED
     const CloudStatus status = cloudStatus.load();
     Serial.print(" | WiFi:");
     Serial.print(status == CloudStatus::Offline ? "❌Disconnected" : "✅Connected");
@@ -1212,7 +1210,7 @@ void printStatusReport()
     failCount = 0;
 }
 
-#if FIREBASE_ENABLED
+#ifdef REMOTE_FIREBASE_ENABLED
 static void initializeWiFi()
 {
     Serial.println("Connecting to WiFi...");

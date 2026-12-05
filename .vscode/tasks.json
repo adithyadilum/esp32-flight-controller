@@ -20,6 +20,8 @@
 			"command": "pio",
 			"args": [
 				"run",
+				"--environment",
+				"${input:firmwareEnvironment}",
 				"--target",
 				"upload"
 			],
@@ -28,6 +30,14 @@
 			"problemMatcher": [
 				"$platformio"
 			]
+		}
+	],
+	"inputs": [
+		{
+			"id": "firmwareEnvironment",
+			"type": "pickString",
+			"description": "Choose the firmware for the connected ESP32",
+			"options": ["stable_drone", "stable_remote", "web_dashboard"]
 		}
 	]
 }

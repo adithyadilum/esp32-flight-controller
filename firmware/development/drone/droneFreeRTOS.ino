@@ -1093,7 +1093,6 @@ void setup()
     systemInitialized = true;
     // statusAlert(1); // Bootup complete alert - DISABLED to prevent continuous buzzing
 }
-}
 
 void loop()
 {
