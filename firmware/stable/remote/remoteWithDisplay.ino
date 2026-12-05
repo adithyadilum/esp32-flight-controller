@@ -1,53 +1,34 @@
 /*
- * DEVELOPMENT VERSION - Complete Remote Controller - Stable Non-FreeRTOS Version
- * 🔬 DEVELOPMENT FIRMWARE FOR ENHANCED CONTROL FEATURES
- *
- * Reliable control at 200ms intervals (5Hz) for stable drone communication
- * Compatible with droneFreeRTOS.ino
- *
- * DEVELOPMENT FOCUS:
- * - Advanced control modes and flight assistance
- * - Real-time PID parameter tuning interface
- * - Enhanced telemetry display and data logging
- * - Flight mode switching (Stabilized/Manual) and safety enhancements
- *
- * CONTROL FEATURES:
- * - Virtual throttle with rate limiting for smooth control
- * - ARM/DISARM safety switch (Toggle 1)
- * - Flight mode switching: Stabilized/Manual (Toggle 2)
- * - Comprehensive telemetry display and Firebase logging
- * - Manual throttle reset via joystick button
- *
- * ⚠ EXPERIMENTAL - FOR DEVELOPMENT USE ONLY
- * Use stable_remote/remoteControllerStable.ino for production flights
+ * ESP32 remote controller for the stable drone firmware.
+ * Sends controls every 20 ms and displays RF and telemetry status on an OLED.
+ * Optional Firebase logging runs in a separate task.
  */
 
+#include <Arduino.h>
 #include <SPI.h>
 #include <RF24.h>
-#include <WiFi.h>
-#include <Firebase_ESP_Client.h>
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 
-// Firebase configuration
-#define FIREBASE_HOST "skyforge-4606b-default-rtdb.asia-southeast1.firebasedatabase.app"
-#define FIREBASE_DB_URL "https://" FIREBASE_HOST
-#define FIREBASE_AUTH "HBgETEJwFCsLswgXH2SuzYupJPWhJqWnJdfkFvGO"
-#define WIFI_SSID "Dialog 4G"
-#define WIFI_PASSWORD "0N7NT00ANTQ"
+#if __has_include("remote_secrets.h")
+#include "remote_secrets.h"
+#endif
 
-// Upload frequency configuration (in milliseconds)
-#define FIREBASE_UPLOAD_INTERVAL 5000 // 5 seconds (conservative for stability)
-#define FIREBASE_ENABLED true         // Enabled with simple approach
+#if defined(WIFI_SSID) && defined(WIFI_PASSWORD) && defined(FIREBASE_DB_URL) && defined(FIREBASE_AUTH)
+#define FIREBASE_ENABLED 1
+#include <atomic>
+#include <ctime>
+#include <WiFi.h>
+#include <Firebase_ESP_Client.h>
+#include <freertos/queue.h>
+#include <freertos/task.h>
+#else
+#define FIREBASE_ENABLED 0
+#endif
 
 // OLED Display Configuration - Set to false to completely disable OLED functionality
 #define OLED_ENABLED true // Set to true to enable OLED display functionality
-
-// Common testing intervals:
-// 10000  = 10 seconds (normal)
-// 30000  = 30 seconds (slow/production)
-// 60000  = 1 minute (very slow)
 
 // Pin Definitions
 #define CE_PIN 4
@@ -57,7 +38,8 @@
 #define SCREEN_WIDTH 128    // OLED display width, in pixels
 #define SCREEN_HEIGHT 64    // OLED display height, in pixels
 #define OLED_RESET -1       // Reset pin # (or -1 if sharing Arduino reset pin)
-#define SCREEN_ADDRESS 0x3C // See datasheet for Address; 0x3D for 128x64, 0x3C for 128x32
+#define SCREEN_ADDRESS 0x3C
+#define SCREEN_FALLBACK_ADDRESS 0x3D
 
 // Joystick pins - Updated configuration
 #define JOY1_X_PIN 39   // Joystick 1 X-axis
@@ -75,11 +57,6 @@ const byte address[6] = "00001";
 // OLED Display object
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 
-// Firebase objects
-FirebaseData firebaseData;
-FirebaseAuth auth;
-FirebaseConfig config;
-
 // Control packet (12 bytes) - Added button states and toggle switches
 struct ControlPacket
 {
@@ -93,7 +70,7 @@ struct ControlPacket
     uint8_t toggle2;  // Toggle switch 2 state (0 = off, 1 = on)
 };
 
-// Enhanced telemetry packet (22 bytes) - matches drone with lux, altitude, UV index, eCO2, and TVOC
+// Stable drone telemetry layout includes a padding byte after humidity.
 struct TelemetryPacket
 {
     int16_t temperature;  // x100 - Real BME280 data
@@ -111,36 +88,79 @@ struct TelemetryPacket
     uint16_t TVOC;        // Total VOC in ppb from ENS160
 };
 
+static_assert(sizeof(ControlPacket) == 12, "Unexpected control packet size");
+static_assert(sizeof(TelemetryPacket) == 24, "Unexpected stable telemetry packet size");
+
+constexpr unsigned long CONTROL_INTERVAL_MS = 20;
+constexpr unsigned long TELEMETRY_FRESHNESS_MS = 3000;
 ControlPacket controlData;
 TelemetryPacket telemetryData;
 unsigned long lastControlSend = 0;
-unsigned long lastFirebaseUpload = 0;
 unsigned long lastTelemetryPrint = 0;
 unsigned long lastStatusPrint = 0;
+unsigned long lastRFActivity = 0;
+unsigned long lastTelemetryActivity = 0;
+bool radioAckReceived = false;
 bool telemetryReceived = false;
-bool firebaseReady = false;
-bool wifiConnected = false;
+
+#if FIREBASE_ENABLED
+constexpr bool CLOUD_CONFIGURED =
+    WIFI_SSID[0] != '\0' && FIREBASE_DB_URL[0] != '\0' && FIREBASE_AUTH[0] != '\0';
+constexpr unsigned long FIREBASE_UPLOAD_INTERVAL_MS = 5000;
+constexpr unsigned long CONNECTION_RETRY_INTERVAL_MS = 30000;
+constexpr time_t MIN_SYNCED_TIME = 1700000000;
+
+enum class CloudStatus : uint32_t
+{
+    Offline,
+    WiFiConnected,
+    Ready
+};
+
+struct CloudSample
+{
+    TelemetryPacket telemetry;
+    unsigned long receivedAt;
+    bool armed;
+    bool stabilized;
+    int successCount;
+    int failCount;
+};
+
+static std::atomic<CloudStatus> cloudStatus{CloudStatus::Offline};
+static QueueHandle_t cloudSamples = nullptr;
+static FirebaseData firebaseData;
+static FirebaseAuth auth;
+static FirebaseConfig config;
+static void runCloudLogging(void *);
+#endif
 
 // Virtual Throttle Mode variables
 int16_t virtualThrottle = 0;           // Current virtual throttle value (0 to 3000)
 const int16_t THROTTLE_DEADZONE = 200; // Deadzone around center (±200)
-const int16_t THROTTLE_RATE = 120;     // Throttle change rate per update (reach max in ~5 seconds)
+const int16_t THROTTLE_RATE = 120;     // Throttle change per update at full stick input
 const int16_t THROTTLE_MIN = 0;        // Minimum throttle value (0% power)
 const int16_t THROTTLE_MAX = 3000;     // Maximum throttle value (100% power)
 const int16_t CONTROL_DEADZONE = 150;  // Deadzone for roll/pitch/yaw controls
 
 // Safety and control mode variables
 bool isArmed = false;          // Arm/disarm state (Toggle 1)
-bool isStabilizedMode = true;  // Flight mode state (Toggle 2) - true = Stabilized, false = Manual
+bool isStabilizedMode = false; // Flight mode state (Toggle 2) - true = Stabilized, false = Manual
 bool lastToggle1State = false; // For edge detection
 bool lastToggle2State = false; // For edge detection
 
 // Statistics tracking
 int successCount = 0;
 int failCount = 0;
-int telemetryCount = 0;
-int packetNumber = 1;
-bool displayAvailable = false; // Track if OLED display is working
+uint32_t telemetryCount = 0;
+uint32_t packetNumber = 1;
+uint8_t displayAddress = 0;
+
+void readJoystickInputs();
+void sendControlData();
+void printTelemetryData();
+void printStatusReport();
+void handleSafetyToggleSwitches();
 
 void scanI2CDevices()
 {
@@ -222,7 +242,7 @@ static void buildWave(char *buf, uint8_t width, uint8_t phase)
 // Startup marquee: big scrolling "SKY FORGE" text (size 4)
 static void showStartupMarquee()
 {
-    if (!displayAvailable)
+    if (displayAddress == 0)
         return;
 
     // Compute scale so both "SKY" (top-left) and "FORGE" (bottom-right) fit
@@ -309,42 +329,21 @@ static void showStartupMarquee()
         display.display();
 
         // Pace to meet the per-frame budget, absorbing drawing time
-        unsigned long now = millis();
-        unsigned long deadline = nextDeadline + perFrameBudget;
-        if (now < deadline)
+        nextDeadline += perFrameBudget;
+        const long remaining = static_cast<long>(nextDeadline - millis());
+        if (remaining > 0)
         {
-            delay(deadline - now);
-        }
-        nextDeadline = deadline;
-    }
-
-    // Hold both words in place for 1 second
-    {
-        unsigned long holdStart = millis();
-        while (millis() - holdStart < 1000)
-        {
-            display.clearDisplay();
-            display.setTextColor(SSD1306_WHITE);
-            display.setTextSize(scale);
-
-            display.setCursor(skyFinalX, skyFinalY);
-            display.print(wordTop);
-
-            display.setCursor(forgeFinalX, forgeFinalY);
-            display.print(wordBottom);
-
-            display.display();
-            delay(10);
+            delay(remaining);
         }
     }
 
-    // After the SKY/FORGE hold, proceed directly to main screen
-    return;
+    // The OLED retains the final frame until the status screen is drawn.
+    delay(1000);
 }
 
 void updateOLEDDisplay()
 {
-    if (!displayAvailable)
+    if (displayAddress == 0)
     {
         return; // Skip display update if display is not available
     }
@@ -402,88 +401,30 @@ void updateOLEDDisplay()
         // We'll control positions manually to add spacing and adjust sizes
 
         // --- Animated waves and status determination ---
-        static uint8_t phase4 = 0; // for 4-char waves (WiFi/NRF)
-        static uint8_t phase3 = 0; // retained (unused for Recv/Up now)
+        static uint8_t phase4 = 0;
         phase4 = (phase4 + 1) % 4;
-        phase3 = (phase3 + 1) % 3;
 
         char wave4[5]; // e.g., ".:::" for WiFi/NRF
-        char wave3[4]; // legacy 3-char wave (kept for compatibility if needed)
         buildWave(wave4, 4, phase4);
-        buildWave(wave3, 3, phase3);
 
-        // Custom patterns for Recv (6 frames) and Up (7 frames)
+        static constexpr const char *recvFrames[] = {":::", ":: ", ":  ", "  :", " ::"};
+        static constexpr const char *uploadFrames[] = {":::", " ::", "  :", "   ", ":", ":: "};
         static uint8_t phaseRecv = 0;
         static uint8_t phaseUp = 0;
-        phaseRecv = (phaseRecv + 1) % 5;
-        phaseUp = (phaseUp + 1) % 6;
+        phaseRecv = (phaseRecv + 1) % (sizeof(recvFrames) / sizeof(recvFrames[0]));
+        phaseUp = (phaseUp + 1) % (sizeof(uploadFrames) / sizeof(uploadFrames[0]));
 
-        char recvPat[4];
-        char upPat[4];
-        // Recv sequence: ":::", ":: ", ":  ", "  :", " ::"
-        switch (phaseRecv)
-        {
-        case 0:
-            strncpy(recvPat, ":::", 4);
-            break;
-        case 1:
-            strncpy(recvPat, ":: ", 4);
-            break;
-        case 2:
-            strncpy(recvPat, ":  ", 4);
-            break;
-        case 3:
-            strncpy(recvPat, "  :", 4);
-            break;
-        case 4:
-            strncpy(recvPat, " ::", 4);
-            break;
-        }
-        // Up sequence: ":::", " ::", "  :", "   ", ":", ":: "
-        switch (phaseUp)
-        {
-        case 0:
-            strncpy(upPat, ":::", 4);
-            break;
-        case 1:
-            strncpy(upPat, " ::", 4);
-            break;
-        case 2:
-            strncpy(upPat, "  :", 4);
-            break;
-        case 3:
-            strncpy(upPat, "   ", 4);
-            break;
-        case 4:
-            strncpy(upPat, ":", 4);
-            break;
-        case 5:
-            strncpy(upPat, ":: ", 4);
-            break;
-        }
-
-        // Track recent NRF/telemetry activity using existing counters
-        static int lastSuccessCount = -1;
-        static unsigned long lastRFActivity = 0;
-        static int lastTelemetryCountSeen = -1;
-        static unsigned long lastTelemetryActivity = 0;
-
-        unsigned long now = millis();
-        if (successCount != lastSuccessCount)
-        {
-            lastSuccessCount = successCount;
-            lastRFActivity = now;
-        }
-        if (telemetryCount != lastTelemetryCountSeen)
-        {
-            lastTelemetryCountSeen = telemetryCount;
-            lastTelemetryActivity = now;
-        }
-
-        bool wifiOk = (WiFi.status() == WL_CONNECTED);       // use live WiFi status
-        bool nrfOk = (now - lastRFActivity) <= 3000;         // recent successful radio write
-        bool recvOk = (now - lastTelemetryActivity) <= 3000; // recent telemetry
-        bool upOk = (wifiConnected && firebaseReady);        // upload readiness (no timestamp available)
+        const unsigned long now = millis();
+        const bool nrfOk = radioAckReceived && now - lastRFActivity < TELEMETRY_FRESHNESS_MS;
+        const bool recvOk = telemetryReceived && now - lastTelemetryActivity < TELEMETRY_FRESHNESS_MS;
+#if FIREBASE_ENABLED
+        const CloudStatus status = cloudStatus.load();
+        const bool wifiOk = status != CloudStatus::Offline;
+        const bool upOk = status == CloudStatus::Ready;
+#else
+        constexpr bool wifiOk = false;
+        constexpr bool upOk = false;
+#endif
 
         // Read live joystick values for display (independent of arm state)
         int joy1_x_disp = analogRead(JOY1_X_PIN);
@@ -589,7 +530,7 @@ void updateOLEDDisplay()
             display.setCursor(leftStartX, y);
             display.print(lPrefix);
             if (recvOk)
-                display.print(recvPat);
+                display.print(recvFrames[phaseRecv]);
             else
                 display.print("!");
             display.print(' ');
@@ -598,7 +539,7 @@ void updateOLEDDisplay()
             display.print(' ');
             display.print("Up ");
             if (upOk)
-                display.print(upPat);
+                display.print(uploadFrames[phaseUp]);
             else
                 display.print("!");
         }
@@ -652,7 +593,7 @@ void updateOLEDDisplay()
         }
 
         // Try to update the physical display with I2C error checking
-        Wire.beginTransmission(SCREEN_ADDRESS);
+        Wire.beginTransmission(displayAddress);
         byte i2cError = Wire.endTransmission();
 
         if (i2cError == 0)
@@ -694,6 +635,22 @@ void setup()
     Serial.println("=== Complete Remote Controller - Stable Version ===");
     Serial.println("Compatible with droneFreeRTOS.ino");
 
+    pinMode(JOY1_X_PIN, INPUT);
+    pinMode(JOY1_Y_PIN, INPUT);
+    pinMode(JOY1_BTN_PIN, INPUT_PULLUP);
+    pinMode(JOY2_X_PIN, INPUT);
+    pinMode(JOY2_Y_PIN, INPUT);
+    pinMode(JOY2_BTN_PIN, INPUT_PULLUP);
+    pinMode(TOGGLE_SW1_PIN, INPUT_PULLUP);
+    pinMode(TOGGLE_SW2_PIN, INPUT_PULLUP);
+
+    controlData.throttle = -3000;
+    controlData.joy1_btn = 1;
+    controlData.joy2_btn = 1;
+    controlData.toggle2 = digitalRead(TOGGLE_SW2_PIN) == LOW;
+    lastToggle2State = controlData.toggle2;
+    isStabilizedMode = lastToggle2State;
+
 // Initialize I2C only if OLED is enabled
 #if OLED_ENABLED
     Serial.println("🔧 Initializing I2C for OLED display...");
@@ -710,49 +667,28 @@ void setup()
     Serial.println("🖥  Initializing OLED Display...");
     delay(100); // Additional delay before display initialization
 
-    // Try multiple initialization attempts
-    bool displayInitialized = false;
-    int initAttempts = 0;
-    const int maxInitAttempts = 3;
-
-    while (!displayInitialized && initAttempts < maxInitAttempts)
+    // SSD1306::begin allocates its buffer but does not check for an I2C ACK.
+    constexpr uint8_t displayAddresses[] = {SCREEN_ADDRESS, SCREEN_FALLBACK_ADDRESS};
+    constexpr int maxInitAttempts = 3;
+    for (int attempt = 1; attempt <= maxInitAttempts && displayAddress == 0; ++attempt)
     {
-        initAttempts++;
-        Serial.print("   Attempt ");
-        Serial.print(initAttempts);
-        Serial.print("/");
-        Serial.print(maxInitAttempts);
-        Serial.println("...");
-
-        // Try address 0x3C first (most common)
-        if (display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS))
+        for (uint8_t candidate : displayAddresses)
         {
-            Serial.println("✅ OLED Display initialized at address 0x3C!");
-            displayInitialized = true;
-            displayAvailable = true;
+            Wire.beginTransmission(candidate);
+            if (Wire.endTransmission() == 0 && display.begin(SSD1306_SWITCHCAPVCC, candidate, true, false))
+            {
+                displayAddress = candidate;
+                Serial.printf("OLED initialized at address 0x%02X\n", static_cast<unsigned int>(displayAddress));
+                break;
+            }
         }
-        else
+        if (displayAddress == 0 && attempt < maxInitAttempts)
         {
-            Serial.println("❌ Failed at address 0x3C, trying 0x3D...");
-
-            // Try alternative address 0x3D
-            if (display.begin(SSD1306_SWITCHCAPVCC, 0x3D))
-            {
-                Serial.println("✅ OLED Display initialized at address 0x3D!");
-                displayInitialized = true;
-                displayAvailable = true;
-            }
-            else
-            {
-                Serial.print("❌ Failed at address 0x3D (attempt ");
-                Serial.print(initAttempts);
-                Serial.println(")");
-                delay(500); // Wait before retry
-            }
+            delay(500);
         }
     }
 
-    if (!displayInitialized)
+    if (displayAddress == 0)
     {
         Serial.println("❌ OLED Display initialization FAILED after all attempts!");
         Serial.println("🔍 Troubleshooting steps:");
@@ -765,7 +701,6 @@ void setup()
         Serial.println("   3. Check if display requires different I2C address");
         Serial.println("   4. Ensure pull-up resistors on SDA/SCL (usually built-in)");
         Serial.println("⚠  Continuing without display - drone control will work normally");
-        displayAvailable = false;
     }
     else
     {
@@ -787,35 +722,7 @@ void setup()
 #else
     Serial.println("⚠  OLED Display disabled in configuration");
     Serial.println("💡 System optimized for drone control without display");
-    displayAvailable = false;
-#endif // Initialize pins
-    pinMode(JOY1_X_PIN, INPUT);
-    pinMode(JOY1_Y_PIN, INPUT);
-    pinMode(JOY1_BTN_PIN, INPUT_PULLUP); // Joystick 1 button (not functioning well)
-    pinMode(JOY2_X_PIN, INPUT);
-    pinMode(JOY2_Y_PIN, INPUT);
-    pinMode(JOY2_BTN_PIN, INPUT_PULLUP); // Joystick 2 button
-    pinMode(TOGGLE_SW1_PIN, INPUT_PULLUP);
-    pinMode(TOGGLE_SW2_PIN, INPUT_PULLUP);
-
-    // Initialize control data with safe defaults
-    controlData.throttle = 0;
-    controlData.roll = 0;
-    controlData.pitch = 0;
-    controlData.yaw = 0;
-    controlData.joy1_btn = 1; // Released
-    controlData.joy2_btn = 1; // Released
-    controlData.toggle1 = 0;  // Off
-    controlData.toggle2 = 0;  // Off
-
-    // Initialize virtual throttle
-    virtualThrottle = 0;
-
-    // Initialize safety states
-    isArmed = false;
-    isStabilizedMode = true; // Default to stabilized mode
-    lastToggle1State = false;
-    lastToggle2State = false;
+#endif
 
     // Initialize radio with PROVEN configuration
     SPI.begin();
@@ -847,33 +754,33 @@ void setup()
 
     Serial.println("✓ Radio configured successfully!");
 
-    // Initialize WiFi and Firebase only if enabled
-    if (FIREBASE_ENABLED)
+    // Firebase network waits must not delay RF control packets.
+#if FIREBASE_ENABLED
+    if (CLOUD_CONFIGURED)
     {
-        initializeWiFi();
-        if (wifiConnected)
+        cloudSamples = xQueueCreate(1, sizeof(CloudSample));
+        if (cloudSamples != nullptr &&
+            xTaskCreate(runCloudLogging, "cloud", 8192, nullptr, tskIDLE_PRIORITY + 1, nullptr) == pdPASS)
         {
-            initializeFirebase();
+            Serial.printf("Firebase upload interval: %lu seconds\n", FIREBASE_UPLOAD_INTERVAL_MS / 1000);
+        }
+        else
+        {
+            if (cloudSamples != nullptr)
+            {
+                vQueueDelete(cloudSamples);
+                cloudSamples = nullptr;
+            }
+            Serial.println("Firebase task initialization failed");
         }
     }
-    else
+    if (cloudSamples == nullptr)
+#endif
     {
-        Serial.println("Firebase disabled - running in offline mode");
+        Serial.println("Firebase disabled, running in offline mode");
     }
 
-    // Startup animation already shown immediately after OLED init
-
-    Serial.print("Starting low-latency control transmission (50Hz) with virtual throttle mode");
-    if (FIREBASE_ENABLED)
-    {
-        Serial.print(" and cloud upload every ");
-        Serial.print(FIREBASE_UPLOAD_INTERVAL / 1000);
-        Serial.println(" seconds...");
-    }
-    else
-    {
-        Serial.println(" (Firebase disabled)...");
-    }
+    Serial.println("Starting control transmission (50 Hz) with virtual throttle mode");
 
     Serial.println("Virtual Throttle Mode Features:");
     Serial.print("  - Deadzone: ±");
@@ -911,18 +818,21 @@ void loop()
     unsigned long currentTime = millis();
 
     // Send control data at 50Hz (20ms intervals) for low latency
-    if (currentTime - lastControlSend >= 20)
+    if (currentTime - lastControlSend >= CONTROL_INTERVAL_MS)
     {
         readJoystickInputs();
         sendControlData();
+        handleSafetyToggleSwitches();
         lastControlSend = currentTime;
     }
 
-    // Print telemetry every 2 seconds if available
-    if (telemetryReceived && (currentTime - lastTelemetryPrint >= 2000))
+    // Read the clock again because a new telemetry timestamp may have arrived in sendControlData().
+    const unsigned long afterControl = millis();
+    if (telemetryReceived && afterControl - lastTelemetryActivity < TELEMETRY_FRESHNESS_MS &&
+        afterControl - lastTelemetryPrint >= 2000)
     {
         printTelemetryData();
-        lastTelemetryPrint = currentTime;
+        lastTelemetryPrint = afterControl;
     }
 
     // Print status every 10 seconds
@@ -932,52 +842,8 @@ void loop()
         lastStatusPrint = currentTime;
     }
 
-    // Upload to Firebase at specified interval ONLY when telemetry is available
-    if (FIREBASE_ENABLED && firebaseReady && telemetryReceived &&
-        (currentTime - lastFirebaseUpload >= FIREBASE_UPLOAD_INTERVAL))
-    {
-        uploadTelemetryToFirebase();
-        lastFirebaseUpload = currentTime;
-    }
-
-    // Check WiFi/Firebase connection every 30 seconds
-    if (FIREBASE_ENABLED)
-    {
-        static unsigned long lastConnCheck = 0;
-        if (currentTime - lastConnCheck >= 30000)
-        {
-            lastConnCheck = currentTime;
-            if (WiFi.status() != WL_CONNECTED)
-            {
-                wifiConnected = false;
-                firebaseReady = false;
-                Serial.println("WiFi disconnected, attempting reconnection...");
-                initializeWiFi();
-                if (wifiConnected)
-                {
-                    initializeFirebase();
-                }
-            }
-            else if (!firebaseReady)
-            {
-                // WiFi is up but Firebase not ready, try to re-init
-                Serial.println("Firebase not ready, attempting re-initialization...");
-                initializeFirebase();
-            }
-            else
-            {
-                wifiConnected = true;
-            }
-        }
-    }
-
-    // Removed fixed delay to reduce control latency; loop paced by 20ms send interval
-
-    // Handle toggle switch safety and mode features
-    handleSafetyToggleSwitches();
-
     // Update OLED display every 1 second (only if available) - reduced frequency to minimize I2C errors
-    if (displayAvailable)
+    if (displayAddress != 0)
     {
         static unsigned long lastDisplayUpdate = 0;
         if (currentTime - lastDisplayUpdate >= 1000)
@@ -995,7 +861,7 @@ void readJoystickInputs()
     int joy2_x = analogRead(JOY2_X_PIN);
     int joy2_y = analogRead(JOY2_Y_PIN);
 
-    // Read joystick buttons (active LOW, so invert the reading)
+    // Preserve raw active-low button states in the packet (0 means pressed).
     controlData.joy1_btn = digitalRead(JOY1_BTN_PIN); // Note: JOY1 button may not function well
     controlData.joy2_btn = digitalRead(JOY2_BTN_PIN);
 
@@ -1003,11 +869,8 @@ void readJoystickInputs()
     controlData.toggle1 = !digitalRead(TOGGLE_SW1_PIN); // ARM/DISARM switch
     controlData.toggle2 = !digitalRead(TOGGLE_SW2_PIN); // STABILIZED/MANUAL mode switch
 
-    // === FLIGHT MODE CONTROL ===
-    // No emergency stop - removed for mode switching
-
     // === VIRTUAL THROTTLE MODE ===
-    // Only process throttle if armed (Toggle 1 ON)
+    // Only process throttle while the controller is armed.
     if (isArmed)
     {
         // Map joystick Y to throttle rate (-3000 to 3000 range)
@@ -1108,20 +971,31 @@ void sendControlData()
     if (result)
     {
         successCount++;
+        radioAckReceived = true;
+        lastRFActivity = millis();
 
         // Drain all available ACK payloads to avoid stale data and FIFO buildup
         while (radio.isAckPayloadAvailable())
         {
             uint8_t len = radio.getDynamicPayloadSize();
-            if (len >= sizeof(TelemetryPacket))
+            if (len == sizeof(TelemetryPacket))
             {
                 radio.read(&telemetryData, sizeof(telemetryData));
                 telemetryReceived = true;
+                lastTelemetryActivity = millis();
                 telemetryCount++;
+#if FIREBASE_ENABLED
+                if (cloudSamples != nullptr)
+                {
+                    const CloudSample sample{telemetryData, lastTelemetryActivity, controlData.toggle1 == 1,
+                                             controlData.toggle2 == 1, successCount, failCount};
+                    xQueueOverwrite(cloudSamples, &sample);
+                }
+#endif
             }
             else if (len > 0)
             {
-                // Read and discard unexpected short payloads
+                // The development drone uses a different telemetry layout.
                 uint8_t scratch[32];
                 radio.read(scratch, len);
             }
@@ -1300,13 +1174,13 @@ void printStatusReport()
     Serial.print(ESP.getFreeHeap());
     Serial.print(" bytes");
 
-    if (FIREBASE_ENABLED)
-    {
-        Serial.print(" | WiFi:");
-        Serial.print(wifiConnected ? "✅Connected" : "❌Disconnected");
-        Serial.print(" | Firebase:");
-        Serial.print(firebaseReady ? "✅Ready" : "❌Not Ready");
-    }
+#if FIREBASE_ENABLED
+    const CloudStatus status = cloudStatus.load();
+    Serial.print(" | WiFi:");
+    Serial.print(status == CloudStatus::Offline ? "❌Disconnected" : "✅Connected");
+    Serial.print(" | Firebase:");
+    Serial.print(status == CloudStatus::Ready ? "✅Ready" : "❌Not Ready");
+#endif
     Serial.println();
 
     // === SAFETY STATUS ===
@@ -1338,7 +1212,8 @@ void printStatusReport()
     failCount = 0;
 }
 
-void initializeWiFi()
+#if FIREBASE_ENABLED
+static void initializeWiFi()
 {
     Serial.println("Connecting to WiFi...");
     WiFi.disconnect();
@@ -1356,46 +1231,31 @@ void initializeWiFi()
 
     if (WiFi.status() == WL_CONNECTED)
     {
-        wifiConnected = true;
+        cloudStatus.store(CloudStatus::WiFiConnected);
         Serial.println("\n✅ WiFi connected successfully!");
         Serial.print("🌐 IP address: ");
         Serial.println(WiFi.localIP());
         Serial.print("📶 Signal strength: ");
         Serial.print(WiFi.RSSI());
         Serial.println(" dBm");
-
-        // Configure time for Firebase
-        configTime(0, 0, "pool.ntp.org");
-        // Wait briefly for time to sync (needed for TLS)
-        time_t now = time(nullptr);
-        uint32_t waitMs = 0;
-        while (now < 1700000000 && waitMs < 5000) // ~2023-11-14 epoch threshold
-        {
-            delay(200);
-            waitMs += 200;
-            now = time(nullptr);
-        }
-        Serial.print("⏱ NTP time: ");
-        Serial.println((unsigned long)now);
     }
     else
     {
-        wifiConnected = false;
+        cloudStatus.store(CloudStatus::Offline);
         Serial.println("\n❌ WiFi connection failed!");
         Serial.print("Status code: ");
         Serial.println(WiFi.status());
     }
 }
 
-void initializeFirebase()
+static void initializeFirebase()
 {
-    if (!wifiConnected)
-    {
-        Serial.println("Firebase init skipped - WiFi not connected");
-        return;
-    }
-
     Serial.println("Initializing Firebase connection...");
+
+    if (std::time(nullptr) < MIN_SYNCED_TIME)
+    {
+        configTime(0, 0, "pool.ntp.org");
+    }
 
     config.database_url = FIREBASE_DB_URL;
     config.signer.tokens.legacy_token = FIREBASE_AUTH;
@@ -1413,68 +1273,44 @@ void initializeFirebase()
     // Simple ready check
     if (Firebase.ready())
     {
-        Serial.println("✅ Firebase connected successfully!");
-        firebaseReady = true;
-
-        // Test upload
-        FirebaseJson testJson;
-        testJson.set("test", "connection_test");
-        testJson.set("timestamp", (int)time(nullptr));
-
-        if (Firebase.RTDB.setJSON(&firebaseData, "/connection_test", &testJson))
-        {
-            Serial.println("✅ Firebase write test successful!");
-        }
-        else
-        {
-            Serial.print("❌ Firebase write test failed: ");
-            Serial.println(firebaseData.errorReason());
-            firebaseReady = false;
-        }
+        Serial.println("Firebase client ready");
+        cloudStatus.store(CloudStatus::Ready);
     }
     else
     {
-        Serial.println("❌ Firebase not ready - will retry later");
-        firebaseReady = false;
+        Serial.println("Firebase client initialization pending");
     }
 }
 
-void uploadTelemetryToFirebase()
+static void uploadTelemetryToFirebase(const CloudSample &sample, time_t timestamp)
 {
-    if (!wifiConnected || !firebaseReady)
-    {
-        return; // Need WiFi + Firebase
-    }
-
-    // Create JSON payload with real telemetry only
+    const TelemetryPacket &telemetry = sample.telemetry;
     FirebaseJson json;
     FirebaseJson ctrl;
-    unsigned long timestamp = time(nullptr);
 
-    json.set("timestamp", (int)timestamp);
+    json.set("timestamp", static_cast<unsigned long>(timestamp));
     ctrl.set("rssi", WiFi.RSSI());
-    ctrl.set("armed", isArmed);
-    ctrl.set("mode", isStabilizedMode ? "STABILIZED" : "MANUAL");
-    ctrl.set("success", successCount);
-    ctrl.set("failed", failCount);
+    ctrl.set("armed", sample.armed);
+    ctrl.set("mode", sample.stabilized ? "STABILIZED" : "MANUAL");
+    ctrl.set("success", sample.successCount);
+    ctrl.set("failed", sample.failCount);
     json.set("controller", ctrl);
 
-    // We only call this when telemetryReceived is true
-    json.set("temperature", telemetryData.temperature / 100.0);
-    json.set("humidity", telemetryData.humidity);
-    json.set("pressure", telemetryData.pressureX10 / 10.0);
-    json.set("altitude", telemetryData.altitude / 100.0);
-    json.set("battery", telemetryData.battery);
-    json.set("lux", telemetryData.lux);
-    json.set("uvIndex", telemetryData.uvIndex / 100.0);
-    json.set("eCO2", telemetryData.eCO2);
-    json.set("TVOC", telemetryData.TVOC);
-    json.set("gps_satellites", telemetryData.satellites);
-    json.set("gps_latitude", telemetryData.latitude / 100.0);
-    json.set("gps_longitude", telemetryData.longitude / 100.0);
-    json.set("status", telemetryData.status);
+    json.set("temperature", telemetry.temperature / 100.0);
+    json.set("humidity", telemetry.humidity);
+    json.set("pressure", telemetry.pressureX10 / 10.0);
+    json.set("altitude", telemetry.altitude / 100.0);
+    json.set("battery", telemetry.battery);
+    json.set("lux", telemetry.lux);
+    json.set("uvIndex", telemetry.uvIndex / 100.0);
+    json.set("eCO2", telemetry.eCO2);
+    json.set("TVOC", telemetry.TVOC);
+    json.set("gps_satellites", telemetry.satellites);
+    json.set("gps_latitude", telemetry.latitude / 100.0);
+    json.set("gps_longitude", telemetry.longitude / 100.0);
+    json.set("status", telemetry.status);
 
-    String dataPath = "/telemetry/" + String(timestamp);
+    const String dataPath = "/telemetry/" + String(static_cast<unsigned long>(timestamp));
 
     if (Firebase.RTDB.setJSON(&firebaseData, dataPath.c_str(), &json))
     {
@@ -1484,19 +1320,67 @@ void uploadTelemetryToFirebase()
             Serial.println("✅ Firebase upload successful");
             lastSuccessMessage = millis();
         }
-        firebaseReady = true;
     }
     else
     {
+        const String reason = firebaseData.errorReason();
         Serial.print("❌ Firebase upload failed: ");
-        Serial.println(firebaseData.errorReason());
-        if (firebaseData.errorReason().indexOf("SSL") >= 0 ||
-            firebaseData.errorReason().indexOf("connection") >= 0)
+        Serial.println(reason);
+        if (reason.indexOf("SSL") >= 0 || reason.indexOf("connection") >= 0)
         {
-            firebaseReady = false;
+            cloudStatus.store(CloudStatus::WiFiConnected);
         }
     }
 }
+
+static void runCloudLogging(void *)
+{
+    unsigned long lastConnectionAttempt = millis() - CONNECTION_RETRY_INTERVAL_MS;
+    unsigned long lastUpload = millis();
+    for (;;)
+    {
+        const unsigned long now = millis();
+        const bool connected = WiFi.status() == WL_CONNECTED;
+        if (!connected)
+        {
+            cloudStatus.store(CloudStatus::Offline);
+        }
+        else if (cloudStatus.load() == CloudStatus::Offline)
+        {
+            cloudStatus.store(CloudStatus::WiFiConnected);
+        }
+
+        if (cloudStatus.load() != CloudStatus::Ready &&
+            now - lastConnectionAttempt >= CONNECTION_RETRY_INTERVAL_MS)
+        {
+            lastConnectionAttempt = now;
+            if (!connected)
+            {
+                initializeWiFi();
+            }
+            if (WiFi.status() == WL_CONNECTED)
+            {
+                cloudStatus.store(CloudStatus::WiFiConnected);
+                initializeFirebase();
+            }
+        }
+
+        const unsigned long uploadTime = millis();
+        if (cloudStatus.load() == CloudStatus::Ready && uploadTime - lastUpload >= FIREBASE_UPLOAD_INTERVAL_MS)
+        {
+            lastUpload = uploadTime;
+            CloudSample sample;
+            const time_t timestamp = std::time(nullptr);
+            if (timestamp >= MIN_SYNCED_TIME && xQueueReceive(cloudSamples, &sample, 0) == pdPASS &&
+                millis() - sample.receivedAt < TELEMETRY_FRESHNESS_MS)
+            {
+                uploadTelemetryToFirebase(sample, timestamp);
+            }
+        }
+        delay(100);
+    }
+}
+#endif
 
 void handleSafetyToggleSwitches()
 {
