@@ -1,45 +1,57 @@
-# 🔌 Hardware Directory
+# Hardware wiring
 
-This directory will contain hardware specifications, wiring diagrams, PCB designs, and mechanical drawings for the ESP32 flight controller system.
+The stable targets use two ESP32 Dev Modules. The wiring below follows the [stable drone](../firmware/stable/drone/droneFreeRTOS.ino) and [stable remote](../firmware/stable/remote/remoteWithDisplay.ino) sketches.
 
-## 📁 Planned Contents
+Review the [hardware safety and liability notice](../README.md#hardware-safety-and-liability) before wiring or powering the hardware.
 
-### 📐 Schematics & Wiring
+## Drone controller
 
-- **System wiring diagrams** - Complete electrical connections
-- **Pin configuration charts** - GPIO assignments and functions
-- **Power distribution schematics** - Voltage regulation and filtering
-- **Communication bus layouts** - I2C, SPI, and UART connections
+| Connection | GPIO | Notes |
+| --- | --- | --- |
+| ESC 1 | 13 | Front right, counterclockwise |
+| ESC 2 | 12 | Back right, clockwise |
+| ESC 3 | 14 | Front left, clockwise |
+| ESC 4 | 27 | Back left, counterclockwise |
+| I?C sensors | SDA 21, SCL 22 | MPU6050, BME280, AHT21, BH1750, ENS160 |
+| GPS UART | RX 16, TX 17 | 9600 baud, cross RX and TX |
+| UV sensor | 36 | GUVA-S12SD analog output |
+| Battery sense | 35 | ADC through a voltage divider |
 
-### 🔧 PCB Designs
+The ESC signal range is 1000?2000 ?s at 50 Hz. The battery calculation assumes the divider output is one fifth of the pack voltage. The project used 30 k? and 7.5 k? resistors for that ratio. Keep the ADC input within the ESP32's limits.
 
-- **Flight controller PCB** - Main ESP32 controller board layout
-- **Sensor integration PCB** - I2C multiplexer and sensor mounting
-- **Power distribution PCB** - Regulated power supplies and monitoring
-- **Component placement guides** - Physical layout and mounting
+## Both NRF24L01+ modules
 
-### ⚙️ Mechanical Drawings
+| Signal | GPIO |
+| --- | --- |
+| CE | 4 |
+| CSN | 5 |
+| SCK | 18 |
+| MOSI | 23 |
+| MISO | 19 |
 
-- **Frame specifications** - Quadcopter frame dimensions and mounting
-- **Component mounting** - Sensor placement and orientation
-- **Propeller specifications** - Motor and propeller combinations
-- **Assembly instructions** - Step-by-step build guide
+Use a stable 3.3 V supply for the RF modules and a common ground with the ESP32.
 
-### 📋 Bill of Materials (BOM)
+## Display remote
 
-- **Electronic components** - Complete parts list with specifications
-- **Mechanical hardware** - Screws, standoffs, and mounting hardware
-- **Suppliers and part numbers** - Source information for procurement
-- **Cost analysis** - Budget planning and alternatives
+| Connection | GPIO |
+| --- | --- |
+| Joystick 1 X, Y, button | 39, 36, 33 |
+| Joystick 2 X, Y, button | 34, 35, 32 |
+| Arm toggle | 27 |
+| Flight mode toggle | 14 |
+| OLED I?C | SDA 21, SCL 22 |
 
-## 🚀 Development Status
+The stable remote probes OLED addresses 0x3C and 0x3D.
 
-This directory structure is prepared for future hardware documentation. Current hardware specifications are available in the main README.md file.
+## Development indicators
 
-## 🔗 Current Hardware Info
+The development FreeRTOS drone defines four navigation lights, a white status light, and a buzzer.
 
-For immediate hardware reference, see:
-
-- `../README.md` - Complete pin configuration and component specifications
-- `../docs/PROJECT_PROGRESS.md` - Hardware status and testing results
-- `../firmware/` - Firmware with hardware-specific configurations
+| Output | GPIO |
+| --- | --- |
+| Front right green | 32 |
+| Back right green | 33 |
+| Back left red | 25 |
+| Front left red | 2 |
+| White status | 15 |
+| Buzzer | 26 |

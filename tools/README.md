@@ -66,6 +66,7 @@ These tools support the development process:
 
 ## ⚠️ Safety Notes
 
+- Review the [hardware safety and liability notice](../README.md#hardware-safety-and-liability) before connecting motors or ESCs.
 - **Web interface should not replace** proper remote controller for flight operations
 - **Use only for ground testing** and development purposes
 - **Disable web interface** for production flight operations
