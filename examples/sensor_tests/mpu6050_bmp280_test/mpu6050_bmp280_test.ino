@@ -1,3 +1,4 @@
+#include <Arduino.h>
 #include <Wire.h>
 #include <Adafruit_MPU6050.h>
 #include <Adafruit_BMP280.h>
@@ -31,9 +32,9 @@ void setup()
     delay(100);
 
     // BMP280 initialization
-    if (!bmp.begin(0x76))
-    { // Use 0x77 if your BMP280 is configured that way
-        Serial.println("❌ Could not find BMP280. Check wiring or I2C address!");
+    if (!bmp.begin(0x76) && !bmp.begin(0x77))
+    {
+        Serial.println("BMP280 not found at 0x76 or 0x77. Check wiring.");
         while (1)
             delay(500);
     }
@@ -52,7 +53,12 @@ void setup()
 void loop()
 {
     sensors_event_t a, g, temp_mpu;
-    mpu.getEvent(&a, &g, &temp_mpu);
+    if (!mpu.getEvent(&a, &g, &temp_mpu))
+    {
+        Serial.println("MPU6050 read failed.");
+        delay(1000);
+        return;
+    }
 
     float temp_bmp = bmp.readTemperature();
     float pressure = bmp.readPressure() / 100.0F; // hPa

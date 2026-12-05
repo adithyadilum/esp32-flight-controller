@@ -1,3 +1,4 @@
+#include <Arduino.h>
 #include <Wire.h>
 #include <Adafruit_MPU6050.h>
 #include <Adafruit_Sensor.h>
@@ -35,7 +36,12 @@ void setup()
 void loop()
 {
     sensors_event_t a, g, temp;
-    mpu.getEvent(&a, &g, &temp);
+    if (!mpu.getEvent(&a, &g, &temp))
+    {
+        Serial.println("MPU6050 read failed.");
+        delay(500);
+        return;
+    }
 
     Serial.println("========== Sensor Readings ==========");
     Serial.print("Accel X: ");

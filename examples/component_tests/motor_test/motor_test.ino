@@ -62,8 +62,8 @@ struct JoystickData
     int16_t yaw;       // -512 to 512
     int16_t pitch;     // -512 to 512
     int16_t roll;      // -512 to 512
-    bool btn1;         // Button 1 (emergency stop)
-    bool btn2;         // Button 2 (arm/disarm)
+    uint8_t btn1;      // Button 1 (emergency stop)
+    uint8_t btn2;      // Button 2 (arm/disarm)
 };
 
 // ACK Payload Structure (sent from drone to remote)
@@ -73,14 +73,15 @@ struct AckPayload
     float latitude;  // decimal degrees
     float longitude; // decimal degrees
 
-    uint8_t sensorType; // 0 = MPU6050, 1 = UV/Light, 2 = Air Quality
+    uint8_t sensorType; // 0 = weather, 1 = UV/light, 2 = air quality
+    uint8_t reserved[3];
 
     union
     {
         struct
         {
             float ax, ay, az;
-            float gx, gy, gz;
+            float gx;
         } mpu;
         struct
         {
@@ -93,7 +94,13 @@ struct AckPayload
     } data;
 };
 
-JoystickData joyData = {0, 0, 0, 0, false, false};
+static_assert(sizeof(JoystickData) == 10, "Legacy control packet size changed");
+static_assert(sizeof(AckPayload) == 32, "Telemetry must fit the nRF24L01 ACK payload");
+
+JoystickData joyData{};
+constexpr unsigned long CONTROL_TIMEOUT_MS = 1000;
+unsigned long lastControlAt = 0;
+bool receivedControl = false;
 
 // Round-robin sensor rotation
 uint8_t currentSensor = 0; // 0 = BME280, 1 = UV/Light, 2 = Air Quality
@@ -106,8 +113,6 @@ float latitude = 0.0;
 float longitude = 0.0;
 float temperature = 0.0;
 float humidity = 0.0;
-float ax = 0.0, ay = 0.0, az = 0.0;
-float gx = 0.0, gy = 0.0, gz = 0.0;
 float uv = 0.0, lux = 0.0;
 float tvoc = 0.0, co2 = 0.0;
 
@@ -116,7 +121,6 @@ bool mpuReady = false;
 bool bmeReady = false;
 bool ccsReady = false;
 bool lightReady = false;
-bool gpsReady = false;
 
 // ESC parameters
 const int pwmMin = 1000; // Min pulse width (us)
@@ -137,7 +141,6 @@ ESCState escState = ESC_ARM_MAX;
 unsigned long escArmStart = 0;
 
 // Buzzer control variables
-bool buzzerEnabled = false; // Set to false to disable buzzer by default
 unsigned long buzzerStart = 0;
 unsigned long buzzerDuration = 0;
 bool buzzerActive = false;
@@ -174,7 +177,7 @@ void updateBuzzer()
 
 AckPayload prepareAckPayload()
 {
-    AckPayload ack;
+    AckPayload ack{};
 
     // Always include altitude and GPS
     ack.altitude = altitude;
@@ -189,10 +192,6 @@ AckPayload prepareAckPayload()
     case 0:                            // BME280 temperature and humidity
         ack.data.mpu.ax = temperature; // Reuse mpu struct for temp/humidity
         ack.data.mpu.ay = humidity;
-        ack.data.mpu.az = 0.0;
-        ack.data.mpu.gx = 0.0;
-        ack.data.mpu.gy = 0.0;
-        ack.data.mpu.gz = 0.0;
         break;
 
     case 1: // UV/Light data
@@ -230,27 +229,6 @@ void readSensors()
             Serial.println("BME280 reading failed - NaN values");
         }
     }
-    else
-    {
-        // Set default values if sensor not ready
-        altitude = 0.0;
-        temperature = 0.0;
-        humidity = 45.0 + sin(millis() / 10000.0) * 10.0; // Fallback simulated humidity
-    }
-
-    // Read MPU6050 (IMU data)
-    if (mpuReady)
-    {
-        sensors_event_t a, g, temp;
-        mpu.getEvent(&a, &g, &temp);
-        ax = a.acceleration.x;
-        ay = a.acceleration.y;
-        az = a.acceleration.z;
-        gx = g.gyro.x;
-        gy = g.gyro.y;
-        gz = g.gyro.z;
-    }
-
     // Read GPS data
     while (Serial2.available())
     {
@@ -260,7 +238,6 @@ void readSensors()
             {
                 latitude = gps.location.lat();
                 longitude = gps.location.lng();
-                gpsReady = true;
             }
         }
     }
@@ -366,9 +343,6 @@ void setup()
     {
         Serial.println("CCS811 initialized successfully");
         ccsReady = true;
-        // Wait for the sensor to be ready
-        while (!ccs.available())
-            delay(10);
     }
     else
     {
@@ -445,6 +419,13 @@ void setup()
     esc3.writeMicroseconds(pwmMin);
     esc4.writeMicroseconds(pwmMin);
 
+    if (!esc1.attached() || !esc2.attached() || !esc3.attached() || !esc4.attached())
+    {
+        Serial.println("An ESC output could not be attached. Calibration skipped.");
+        while (true)
+            delay(1000);
+    }
+
     Serial.println("ESCs initialized");
 
     // Set LED to YELLOW during calibration
@@ -457,10 +438,54 @@ void setup()
     buzzerBeep(200);
 }
 
+void receiveControl()
+{
+    if (!radio.available())
+        return;
+
+    const uint8_t payloadLength = radio.getDynamicPayloadSize();
+    if (payloadLength != sizeof(JoystickData))
+    {
+        if (payloadLength != 0)
+        {
+            uint8_t discarded[32];
+            radio.read(discarded, payloadLength);
+        }
+        return;
+    }
+
+    JoystickData command{};
+    radio.read(&command, sizeof(command));
+    if (command.throttle > 1023 || command.btn1 > 1 || command.btn2 > 1)
+        return;
+
+    joyData = command;
+    lastControlAt = millis();
+    receivedControl = true;
+
+    const AckPayload telemetry = prepareAckPayload();
+    radio.writeAckPayload(0, &telemetry, sizeof(telemetry));
+}
+
+void setAllESCs(int pulse)
+{
+    esc1.writeMicroseconds(pulse);
+    esc2.writeMicroseconds(pulse);
+    esc3.writeMicroseconds(pulse);
+    esc4.writeMicroseconds(pulse);
+}
+
 void loop()
 {
-    // Read all sensors
-    readSensors();
+    receiveControl();
+    const bool controlFresh = receivedControl && millis() - lastControlAt < CONTROL_TIMEOUT_MS;
+    if (controlFresh && joyData.btn1 && escState != ESC_DISARMED)
+    {
+        setAllESCs(pwmMin);
+        escState = ESC_DISARMED;
+        buzzerBeep(500);
+        Serial.println("Emergency stop.");
+    }
 
     // Handle round-robin sensor switching
     if (millis() - lastSensorSwitch > sensorSwitchInterval)
@@ -472,34 +497,12 @@ void loop()
         Serial.printf("Switching to sensor: %s\n", sensorNames[currentSensor]);
     }
 
-    // 1. Receive control signals (NRF24L01) and send ACK payload
-    if (radio.available())
-    {
-        JoystickData rxData;
-        radio.read(&rxData, sizeof(rxData));
-        joyData = rxData;
-
-        // Prepare and send ACK payload with telemetry data
-        AckPayload ackPayload = prepareAckPayload();
-        radio.writeAckPayload(0, &ackPayload, sizeof(ackPayload));
-
-        // Debug output
-        Serial.printf("RX: T:%d Y:%d P:%d R:%d B1:%d B2:%d | TX: Alt:%.1f Lat:%.6f Lng:%.6f Type:%d\n",
-                      joyData.throttle, joyData.yaw, joyData.pitch, joyData.roll,
-                      joyData.btn1, joyData.btn2,
-                      ackPayload.altitude, ackPayload.latitude, ackPayload.longitude,
-                      ackPayload.sensorType);
-    }
-
     // 2. ESC arming state machine
     switch (escState)
     {
     case ESC_ARM_MAX:
         // Send max throttle for calibration
-        esc1.writeMicroseconds(pwmMax);
-        esc2.writeMicroseconds(pwmMax);
-        esc3.writeMicroseconds(pwmMax);
-        esc4.writeMicroseconds(pwmMax);
+        setAllESCs(pwmMax);
 
         setLEDColor(HIGH, HIGH, LOW); // Yellow = Calibrating MAX
 
@@ -513,17 +516,14 @@ void loop()
 
     case ESC_ARM_MIN:
         // Send min throttle for calibration
-        esc1.writeMicroseconds(pwmMin);
-        esc2.writeMicroseconds(pwmMin);
-        esc3.writeMicroseconds(pwmMin);
-        esc4.writeMicroseconds(pwmMin);
+        setAllESCs(pwmMin);
 
         setLEDColor(HIGH, LOW, HIGH); // Purple = Calibrating MIN
 
         if (millis() - escArmStart > 1000) // 1 second
         {
-            escState = ESC_READY;
-            Serial.println("ESC calibration complete - Ready for control");
+            escState = ESC_DISARMED;
+            Serial.println("ESC calibration complete. Set throttle to minimum and press Button 2 to arm.");
         }
         break;
 
@@ -532,35 +532,29 @@ void loop()
         // Normal operation: map joystick throttle to ESCs
         setLEDColor(LOW, HIGH, LOW); // Green = Ready
 
-        // Emergency stop
-        if (joyData.btn1)
+        if (!controlFresh)
         {
+            setAllESCs(pwmMin);
             escState = ESC_DISARMED;
-            buzzerBeep(500); // Emergency beep
-            Serial.println("EMERGENCY STOP!");
+            buzzerBeep(500);
+            Serial.println("Control signal lost.");
             break;
         }
 
         // Motor control - all motors get same throttle for now (no mixing)
         uint16_t esc_pwm = map(joyData.throttle, 0, 1023, pwmMin, pwmMax);
-        esc1.writeMicroseconds(esc_pwm);
-        esc2.writeMicroseconds(esc_pwm);
-        esc3.writeMicroseconds(esc_pwm);
-        esc4.writeMicroseconds(esc_pwm);
+        setAllESCs(esc_pwm);
         break;
     }
 
     case ESC_DISARMED:
         // Send min throttle (motors off)
-        esc1.writeMicroseconds(pwmMin);
-        esc2.writeMicroseconds(pwmMin);
-        esc3.writeMicroseconds(pwmMin);
-        esc4.writeMicroseconds(pwmMin);
+        setAllESCs(pwmMin);
 
         setLEDColor(HIGH, LOW, LOW); // Red = Disarmed
 
         // Re-arm with button 2
-        if (joyData.btn2)
+        if (controlFresh && !joyData.btn1 && joyData.btn2 && joyData.throttle == 0)
         {
             escState = ESC_READY;
             buzzerBeep(200); // Re-arm confirmation beep
@@ -571,6 +565,7 @@ void loop()
 
     // Update buzzer state
     updateBuzzer();
+    readSensors();
 
     delay(20); // 50Hz update rate
 }

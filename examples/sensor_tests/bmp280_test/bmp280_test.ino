@@ -1,6 +1,6 @@
+#include <Arduino.h>
 #include <Wire.h>
-#include <Adafruit_Sensor.h>
-#include <Adafruit_BMP280.h> // BMP280, not BME280
+#include <Adafruit_BMP280.h>
 
 Adafruit_BMP280 bmp; // Use I2C interface
 
@@ -12,11 +12,10 @@ void setup()
 
     Serial.println("BMP280 Test");
 
-    // Initialize sensor (default I2C address is 0x76 or 0x77)
-    if (!bmp.begin(0x76))
-    { // Try 0x77 if this fails
-        Serial.println("❌ BMP280 not found. Check wiring or I2C address!");
-        while (1)
+    if (!bmp.begin(0x76) && !bmp.begin(0x77))
+    {
+        Serial.println("BMP280 not found at 0x76 or 0x77. Check wiring.");
+        while (true)
             delay(500);
     }
 

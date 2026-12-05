@@ -4,15 +4,17 @@
 
 Adafruit_MPU6050 mpu;
 
-const int SAMPLE_RATE_HZ = 200;
-const int DURATION_SEC = 15;
-const int NUM_SAMPLES = SAMPLE_RATE_HZ * DURATION_SEC;
+constexpr int SAMPLE_RATE_HZ = 200;
+constexpr int DURATION_SEC = 15;
+constexpr int NUM_SAMPLES = SAMPLE_RATE_HZ * DURATION_SEC;
+constexpr unsigned long SAMPLE_INTERVAL_MS = 1000UL / SAMPLE_RATE_HZ;
 
 void setup()
 {
     Serial.begin(115200);
     while (!Serial)
     {
+        delay(10);
     }
     Serial.println("\n=== IMU CALIBRATION TOOL ===");
     if (!mpu.begin())
@@ -33,11 +35,9 @@ void setup()
     double gxSum = 0, gySum = 0, gzSum = 0;
     int valid = 0;
 
-    unsigned long interval = 1000UL / SAMPLE_RATE_HZ;
-    unsigned long next = millis();
-
     for (int i = 0; i < NUM_SAMPLES; i++)
     {
+        const unsigned long sampleStart = millis();
         sensors_event_t a, g, temp;
         if (mpu.getEvent(&a, &g, &temp))
         {
@@ -53,13 +53,12 @@ void setup()
         {
             Serial.printf("Progress: %d/%d (%.0f%%)\n", i, NUM_SAMPLES, (i * 100.0) / NUM_SAMPLES);
         }
-        next += interval;
-        long wait = (long)next - (long)millis();
-        if (wait > 0)
-            delay(wait);
+        const unsigned long elapsed = millis() - sampleStart;
+        if (elapsed < SAMPLE_INTERVAL_MS)
+            delay(SAMPLE_INTERVAL_MS - elapsed);
     }
 
-    if (valid < NUM_SAMPLES * 0.5)
+    if (valid < NUM_SAMPLES / 2)
     {
         Serial.println("Too few valid samples. Retry.");
         return;
@@ -81,15 +80,7 @@ void setup()
     Serial.printf("Gyro offsets (rad/s):  X=%.6f Y=%.6f Z=%.6f\n", gxOff, gyOff, gzOff);
     Serial.printf("Mounting angle (deg):  Roll=%.4f Pitch=%.4f\n", rollDeg, pitchDeg);
 
-    Serial.println("\nPaste into flight_controller-v2.cpp:");
-    Serial.printf("const float IMU_ROLL_OFFSET_DEG = %.6ff;\n", rollDeg);
-    Serial.printf("const float IMU_PITCH_OFFSET_DEG = %.6ff;\n", pitchDeg);
-    Serial.printf("const float IMU_ACCEL_X_OFFSET = %.6ff;\n", axOff);
-    Serial.printf("const float IMU_ACCEL_Y_OFFSET = %.6ff;\n", ayOff);
-    Serial.printf("const float IMU_ACCEL_Z_OFFSET = %.6ff;\n", (azOff - 9.81)); // subtract gravity for stored offset
-    Serial.printf("const float IMU_GYRO_X_OFFSET = %.6ff;\n", gxOff);
-    Serial.printf("const float IMU_GYRO_Y_OFFSET = %.6ff;\n", gyOff);
-    Serial.printf("const float IMU_GYRO_Z_OFFSET = %.6ff;\n", gzOff);
+    Serial.printf("Accel Z bias when upright (m/s^2): %.5f\n", azOff - SENSORS_GRAVITY_STANDARD);
     Serial.println("\nDone.");
 }
 
