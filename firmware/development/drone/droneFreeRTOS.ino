@@ -28,6 +28,7 @@
  * to keep telemetry focused on sensor data only.
  */
 
+#include <Arduino.h>
 #include <SPI.h>
 #include <RF24.h>
 #include <Wire.h>
@@ -43,6 +44,9 @@
 #include <freertos/semphr.h>
 #include <Adafruit_MPU6050.h>
 #include <Adafruit_Sensor.h>
+#include "flight_control_math.h"
+
+using flight_control::PIDController;
 
 // Pin Definitions
 #define CE_PIN 4
@@ -172,11 +176,18 @@ Adafruit_BME280 bme280;
 Adafruit_AHTX0 aht;
 TinyGPSPlus gps;
 BH1750 lightMeter;
-ScioSense_ENS160 ens160(ENS160_I2CADDR_1); // Prefer standard 0x53 address; will probe and retry in init
+struct ENS160Device
+{
+    uint8_t address;
+    ScioSense_ENS160 sensor;
+
+    explicit ENS160Device(uint8_t i2cAddress) : address(i2cAddress), sensor(i2cAddress) {}
+};
+static ENS160Device *ens160 = nullptr;
 Adafruit_MPU6050 mpu6050;
 
 // Track GPS altitude (meters) separately for fusion with barometric altitude
-volatile float gpsAltitudeMeters = NAN;
+static float gpsAltitudeMeters = NAN; // Protected by telemetryMutex.
 
 // ESC Servo objects
 Servo esc1, esc2, esc3, esc4;
@@ -213,267 +224,8 @@ struct TelemetryPacket
     uint16_t TVOC;        // Total VOC in ppb from ENS160
 };
 
-// Enhanced PID Controller Structure with Advanced Features
-struct PIDController
-{
-    double setpoint;
-    double smoothedSetpoint; // For setpoint smoothing
-    double input;
-    double filteredInput; // For derivative filtering
-    double output;
-    double kp, ki, kd;
-    double lastInput;
-    double lastFilteredInput;
-    double iTerm;
-    double outputMin, outputMax;
-    double iTermMin, iTermMax; // Separate integral limits for anti-windup
-    unsigned long lastTime;
-    bool enabled;
-    bool allowIntegral; // Gating flag for integrator (throttle / on-ground suppression)
-
-    // Cached last-loop terms for accurate diagnostics (avoid recomputation artifacts)
-    double lastPTerm;
-    double lastITerm;
-    double lastDTerm;
-    double lastDt; // seconds
-
-    // Derivative filtering
-    double derivativeAlpha; // Low-pass filter coefficient for derivative
-
-    // Setpoint smoothing
-    double setpointAlpha; // Smoothing factor for setpoint changes
-
-    // Anti-windup flags
-    bool wasOutputSaturated;
-    bool wasIntegralSaturated;
-
-    void initialize(double p, double i, double d, double minOut, double maxOut)
-    {
-        kp = p;
-        ki = i;
-        kd = d;
-        outputMin = minOut;
-        outputMax = maxOut;
-
-        // Set integral limits to 50% of output range to prevent windup
-        double range = outputMax - outputMin;
-        iTermMin = outputMin + range * 0.25;
-        iTermMax = outputMax - range * 0.25;
-
-        input = 0;
-        output = 0;
-        lastInput = 0;
-        lastFilteredInput = 0;
-        filteredInput = 0;
-        iTerm = 0;
-        setpoint = 0;
-        smoothedSetpoint = 0;
-        lastTime = millis();
-        enabled = false;
-        wasOutputSaturated = false;
-        wasIntegralSaturated = false;
-        allowIntegral = true;
-        lastPTerm = 0;
-        lastITerm = 0;
-        lastDTerm = 0;
-        lastDt = 0;
-
-        // Filter coefficients (higher = more filtering)
-        derivativeAlpha = 0.1; // 10% new, 90% old for derivative
-        setpointAlpha = 0.05;  // 5% new, 95% old for setpoint smoothing
-    }
-
-    double compute()
-    {
-        if (!enabled)
-            return 0;
-
-        unsigned long now = millis();
-        double dt = (double)(now - lastTime) / 1000.0; // Convert to seconds for proper units
-
-        // Only compute if sufficient time has passed (minimum 1ms)
-        if (dt < 0.001)
-            return output;
-
-        // Setpoint smoothing - gradual transition to new setpoint
-        smoothedSetpoint = smoothedSetpoint + setpointAlpha * (setpoint - smoothedSetpoint);
-
-        // Input filtering for derivative term
-        filteredInput = filteredInput + derivativeAlpha * (input - filteredInput);
-
-        double error = smoothedSetpoint - input;
-
-        // Proportional term
-        double pTerm = kp * error;
-
-        // Integral term with advanced anti-windup
-        // Only accumulate integral if output is not saturated OR error is helping to reduce saturation
-        const bool shouldAccumulateIntegral = !wasOutputSaturated ||
-                                             (error > 0 && output <= outputMin) ||
-                                             (error < 0 && output >= outputMax);
-        if (shouldAccumulateIntegral && allowIntegral && ki != 0.0)
-        {
-            iTerm += ki * error * dt;
-
-            // Clamp integral term to prevent windup
-            wasIntegralSaturated = false;
-            if (iTerm > iTermMax)
-            {
-                iTerm = iTermMax;
-                wasIntegralSaturated = true;
-            }
-            else if (iTerm < iTermMin)
-            {
-                iTerm = iTermMin;
-                wasIntegralSaturated = true;
-            }
-        }
-
-        // Derivative term with filtered input to reduce noise
-        const double dInput = (filteredInput - lastFilteredInput) / dt;
-        double dTerm = -kd * dInput; // Negative because we want to reduce rate of change (derivative-on-measurement)
-
-        // Compute final output
-        double rawOutput = pTerm + iTerm + dTerm;
-
-        // Output saturation/clamping
-        output = rawOutput;
-        if (output > outputMax)
-        {
-            output = outputMax;
-            wasOutputSaturated = true;
-        }
-        else if (output < outputMin)
-        {
-            output = outputMin;
-            wasOutputSaturated = true;
-        }
-        else
-        {
-            wasOutputSaturated = false;
-        }
-
-        // Remember values for next iteration
-        lastInput = input;
-        lastFilteredInput = filteredInput;
-        lastTime = now;
-
-        // Store diagnostic terms
-        lastPTerm = pTerm;
-        lastITerm = iTerm;
-        lastDTerm = dTerm;
-        lastDt = dt;
-
-        // iTerm leak: bleed accumulated bias slowly when enabled to prevent long-term windup memory
-        if (allowIntegral && PID_ITERM_LEAK > 0.0f)
-        {
-            iTerm *= (1.0 - PID_ITERM_LEAK);
-        }
-
-        return output;
-    }
-
-    void resetMeasurementHistory()
-    {
-        iTerm = 0;
-        output = 0;
-        lastInput = input;
-        lastFilteredInput = input;
-        filteredInput = input;
-        lastTime = millis();
-        wasOutputSaturated = false;
-        wasIntegralSaturated = false;
-        lastPTerm = 0;
-        lastITerm = 0;
-        lastDTerm = 0;
-        lastDt = 0;
-    }
-
-    void reset()
-    {
-        resetMeasurementHistory();
-        smoothedSetpoint = setpoint;
-    }
-
-    void setEnabled(bool enable)
-    {
-        // Start a new measurement history when resuming control.
-        if (enable && !enabled)
-        {
-            resetMeasurementHistory();
-        }
-        enabled = enable;
-    }
-
-    void setTunings(double p, double i, double d)
-    {
-        // Prevent negative gains
-        kp = (p < 0) ? 0 : p;
-        ki = (i < 0) ? 0 : i;
-        kd = (d < 0) ? 0 : d;
-    }
-
-    void setOutputLimits(double min, double max)
-    {
-        if (min >= max)
-            return; // Invalid limits
-
-        outputMin = min;
-        outputMax = max;
-
-        // Update integral limits
-        double range = outputMax - outputMin;
-        iTermMin = outputMin + range * 0.25;
-        iTermMax = outputMax - range * 0.25;
-
-        // Clamp current values if needed
-        if (iTerm > iTermMax)
-            iTerm = iTermMax;
-        else if (iTerm < iTermMin)
-            iTerm = iTermMin;
-
-        if (output > outputMax)
-            output = outputMax;
-        else if (output < outputMin)
-            output = outputMin;
-    }
-
-    void setDerivativeFilter(double alpha)
-    {
-        derivativeAlpha = constrain(alpha, 0.01, 1.0); // Limit to reasonable range
-    }
-
-    void setSetpointSmoothing(double alpha)
-    {
-        setpointAlpha = constrain(alpha, 0.01, 1.0); // Limit to reasonable range
-    }
-
-    void setIntegralEnabled(bool enable, bool resetOnDisable = true)
-    {
-        allowIntegral = enable;
-        if (!enable && resetOnDisable)
-        {
-            // Decay integral smoothly instead of hard zero to avoid step in output
-            iTerm *= 0.5;
-        }
-    }
-
-    void setIntegralLimits(double minPercent, double maxPercent)
-    {
-        double range = outputMax - outputMin;
-        iTermMin = outputMin + range * constrain(minPercent, 0.0, 0.5);
-        iTermMax = outputMax - range * constrain(maxPercent, 0.0, 0.5);
-    }
-
-    // Diagnostic functions
-    double getProportionalTerm() { return lastPTerm; }
-    double getIntegralTerm() { return lastITerm; }
-    double getDerivativeTerm() { return lastDTerm; }
-    double getLastDt() { return lastDt; }
-    bool isOutputSaturated() { return wasOutputSaturated; }
-    bool isIntegralSaturated() { return wasIntegralSaturated; }
-    double getSmoothedSetpoint() { return smoothedSetpoint; }
-};
+static_assert(sizeof(ControlPacket) == 12, "Control packet layout must match the development remote");
+static_assert(sizeof(TelemetryPacket) == 28, "Telemetry packet layout must match the development remote");
 
 // IMU Data Structure
 struct IMUData
@@ -552,16 +304,17 @@ SemaphoreHandle_t controlMutex;
 ControlPacket receivedControl;
 TelemetryPacket telemetryData;
 unsigned long lastControlReceived = 0;
-int packetsReceived = 0;
+uint32_t packetsReceived = 0;
 bool sensorsInitialized = false;
+bool ahtReady = false;
 bool bh1750Ready = false;
-bool ens160Ready = false;
 
 // Motor control variables
 volatile bool motorsArmed = false;
 volatile bool stabilizedMode = false; // Flight mode: true = Stabilized (PID), false = Manual
 volatile int motorSpeeds[4] = {ESC_ARM_PULSE, ESC_ARM_PULSE, ESC_ARM_PULSE, ESC_ARM_PULSE};
 unsigned long lastValidControl = 0;
+uint32_t controlSequence = 0;
 #define CONTROL_TIMEOUT_MS 1000   // 1 second timeout for safety
 #define MIN_THROTTLE_FOR_ARM 1100 // Minimum throttle to consider arming
 #define MOTOR_TASK_STACK 4096
@@ -643,7 +396,6 @@ unsigned long lastBootupBuzz = 0;
 bool navigationLightsOn = true;      // Navigation lights always on when powered
 bool systemInitialized = false;      // Tracks if system is fully initialized
 bool bootupAlertPlayed = false;      // Prevent repeated bootup alert
-bool lastArmedState = false;         // Track previous armed state to detect changes
 float targetAltitude = 0.0;          // Target altitude for altitude hold mode
 float baseThrottleForHover = 1400.0; // Base throttle for hovering (will be auto-adjusted)
 unsigned long lastPIDUpdate = 0;
@@ -684,112 +436,15 @@ int MOTOR2_OFFSET_US = 0; // Back  Right (CW)
 int MOTOR3_OFFSET_US = 0; // Front Left  (CW)
 int MOTOR4_OFFSET_US = 0; // Back  Left  (CCW)
 
-// ================================
-// Scaled Motor Mixing Function (Implements user-specified algorithm)
-// Inputs:
-//   T = base throttle in microseconds (1000..2000)
-//   R, P, Y = normalized control inputs in range [-1.0, 1.0]
-// Output:
-//   Populates motorSpeeds[4] respecting bounds with dynamic scaling to prevent saturation
-// Motor Layout:
-//   M1 = Front Right (CCW) -> esc1 (GPIO 13)
-//   M2 = Back  Right (CW)  -> esc2 (GPIO 12)
-//   M3 = Front Left (CW)   -> esc3 (GPIO 14)
-//   M4 = Back  Left (CCW)  -> esc4 (GPIO 27)
-// Mixing (per requirement):
-//   M1 mix = -k_r*R - k_p*P + k_y*Y
-//   M2 mix = -k_r*R + k_p*P - k_y*Y
-//   M3 mix = +k_r*R - k_p*P - k_y*Y
-//   M4 mix = +k_r*R + k_p*P + k_y*Y
-// Dynamic scaling:
-//   posMax = max positive mix; negMin = most negative mix
-//   s_pos = min(1, (PWM_max - T)/posMax) if posMax>0 else 1
-//   s_neg = min(1, (T - PWM_min)/(-negMin)) if negMin<0 else 1
-//   final = T + s_pos*positive_mix + s_neg*negative_mix
-//   Clamp to [PWM_MIN_PULSE, PWM_MAX_PULSE]
-static inline void applyScaledMotorMix(float T, float R, float P, float Y)
+// Pass the sketch's mixer gains and ESC limits to the shared X-frame mixer.
+static void applyScaledMotorMix(float throttle, float roll, float pitch, float yaw)
 {
-    // Constrain base throttle
-    if (T < PWM_MIN_PULSE)
-        T = PWM_MIN_PULSE;
-    if (T > PWM_MAX_PULSE)
-        T = PWM_MAX_PULSE;
-
-    // Raw mixes (no throttle added yet)
-    float m1 = -MIX_KR * R - MIX_KP * P + MIX_KY * Y; // Front Right (CCW)
-    float m2 = -MIX_KR * R + MIX_KP * P - MIX_KY * Y; // Back Right (CW)
-    float m3 = MIX_KR * R - MIX_KP * P - MIX_KY * Y;  // Front Left (CW)
-    float m4 = MIX_KR * R + MIX_KP * P + MIX_KY * Y;  // Back Left (CCW)
-
-    // Determine scaling needed
-    float posMax = 0.0f;
-    float negMin = 0.0f;
-    if (m1 > posMax)
-        posMax = m1;
-    if (m1 < negMin)
-        negMin = m1;
-    if (m2 > posMax)
-        posMax = m2;
-    if (m2 < negMin)
-        negMin = m2;
-    if (m3 > posMax)
-        posMax = m3;
-    if (m3 < negMin)
-        negMin = m3;
-    if (m4 > posMax)
-        posMax = m4;
-    if (m4 < negMin)
-        negMin = m4;
-
-    float s_pos = 1.0f;
-    float s_neg = 1.0f;
-    if (posMax > 0.0f)
+    const auto pulses = flight_control::mixMotorPulses(throttle, MIX_KR * roll, MIX_KP * pitch,
+                                                        MIX_KY * yaw, PWM_MIN_PULSE, PWM_MAX_PULSE);
+    for (std::size_t motor = 0; motor < pulses.size(); ++motor)
     {
-        float headroomHigh = (float)PWM_MAX_PULSE - T;
-        if (headroomHigh < 0)
-            headroomHigh = 0;
-        s_pos = headroomHigh / posMax;
-        if (s_pos > 1.0f)
-            s_pos = 1.0f;
+        motorSpeeds[motor] = pulses[motor];
     }
-    if (negMin < 0.0f)
-    {
-        float headroomLow = T - (float)PWM_MIN_PULSE;
-        if (headroomLow < 0)
-            headroomLow = 0;
-        s_neg = headroomLow / (-negMin);
-        if (s_neg > 1.0f)
-            s_neg = 1.0f;
-    }
-
-    // Apply scaled mixes
-    float f1 = T + (m1 >= 0 ? s_pos * m1 : s_neg * m1);
-    float f2 = T + (m2 >= 0 ? s_pos * m2 : s_neg * m2);
-    float f3 = T + (m3 >= 0 ? s_pos * m3 : s_neg * m3);
-    float f4 = T + (m4 >= 0 ? s_pos * m4 : s_neg * m4);
-
-    // Clamp and assign
-    if (f1 < PWM_MIN_PULSE)
-        f1 = PWM_MIN_PULSE;
-    if (f1 > PWM_MAX_PULSE)
-        f1 = PWM_MAX_PULSE;
-    if (f2 < PWM_MIN_PULSE)
-        f2 = PWM_MIN_PULSE;
-    if (f2 > PWM_MAX_PULSE)
-        f2 = PWM_MAX_PULSE;
-    if (f3 < PWM_MIN_PULSE)
-        f3 = PWM_MIN_PULSE;
-    if (f3 > PWM_MAX_PULSE)
-        f3 = PWM_MAX_PULSE;
-    if (f4 < PWM_MIN_PULSE)
-        f4 = PWM_MIN_PULSE;
-    if (f4 > PWM_MAX_PULSE)
-        f4 = PWM_MAX_PULSE;
-
-    motorSpeeds[0] = (int)f1; // Front Right (CCW)
-    motorSpeeds[1] = (int)f2; // Back Right (CW)
-    motorSpeeds[2] = (int)f3; // Front Left (CW)
-    motorSpeeds[3] = (int)f4; // Back Left (CCW)
 }
 
 // Function declarations
@@ -818,11 +473,10 @@ void initializeTelemetryData();
 // Sensor and control function declarations
 void readEnvironmentalSensors();
 void updateGPS();
-void handleControlData();
+bool handleControlData();
 void printStatus();
 void scanI2CBus();
 void calibrateAltitude();
-void calculateMotorSpeeds();
 void calculateMotorSpeeds(const ControlPacket &receivedControl);
 void simpleBuzz(int duration_ms);
 
@@ -871,7 +525,6 @@ void setup()
     for (int i = 0; i < 4; i++)
         motorSpeeds[i] = ESC_ARM_PULSE;
     motorsArmed = false;
-    lastArmedState = false; // Initialize state tracking
 
     Serial.println("Initializing system components...");
 
@@ -1044,16 +697,6 @@ void setup()
         0 // Core 0
     );
 
-    xTaskCreatePinnedToCore(
-        motorTask,
-        "MotorTask",
-        MOTOR_TASK_STACK,
-        NULL,
-        MOTOR_TASK_PRIORITY,
-        &motorTaskHandle,
-        1 // Core 1 - dedicated core for motor control
-    );
-
     // Create IMU Task (high frequency sensor reading)
     xTaskCreatePinnedToCore(
         imuTask,
@@ -1076,9 +719,13 @@ void setup()
         1 // Core 1 with motor task
     );
 
-    // Check if tasks were created successfully
-    if (sensorTaskHandle == NULL || radioTaskHandle == NULL || statusTaskHandle == NULL ||
-        motorTaskHandle == NULL || imuTaskHandle == NULL || pidTaskHandle == NULL)
+    // Start the motor task only after all supporting tasks are ready.
+    const bool supportingTasksReady = sensorTaskHandle != nullptr && radioTaskHandle != nullptr &&
+                                      statusTaskHandle != nullptr && imuTaskHandle != nullptr &&
+                                      pidTaskHandle != nullptr;
+    if (!supportingTasksReady ||
+        xTaskCreatePinnedToCore(motorTask, "MotorTask", MOTOR_TASK_STACK, nullptr,
+                                MOTOR_TASK_PRIORITY, &motorTaskHandle, 1) != pdPASS)
     {
         Serial.println("ERROR: Failed to create FreeRTOS tasks!");
         while (1)
@@ -1099,6 +746,14 @@ void loop()
     // FreeRTOS handles all tasks - main loop can be minimal
     // Update status indicators frequently for responsive LED blinking
     updateStatusIndicators();
+
+    static bool reportedArmed = false;
+    const bool armed = motorsArmed;
+    if (armed != reportedArmed)
+    {
+        reportedArmed = armed;
+        statusAlert(armed ? 2 : 4);
+    }
 
     // Print memory usage periodically
     static unsigned long lastMemCheck = 0;
@@ -1180,9 +835,8 @@ void radioTask(void *parameter)
         radioTaskCounter++;
 
         // Drain all incoming control data this cycle to minimize latency
-        while (radio.available())
+        while (handleControlData())
         {
-            handleControlData();
         }
 
         // Wait for next cycle
@@ -1333,7 +987,8 @@ void initializeRealSensors()
         }
 
         // Initialize AHT21
-        if (aht.begin())
+        ahtReady = aht.begin();
+        if (ahtReady)
         {
             if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE)
             {
@@ -1370,64 +1025,34 @@ void initializeRealSensors()
             bh1750Ready = false;
         }
 
-        // Initialize ENS160 air quality sensor with warm-up, address probe, and retries
+        // Each driver instance is bound to its I2C address at construction.
+        static ENS160Device primary(ENS160_I2CADDR_1);
+        static ENS160Device alternate(ENS160_I2CADDR_0);
+        ENS160Device *const candidates[] = {&primary, &alternate};
+        vTaskDelay(pdMS_TO_TICKS(100));
+        for (int attempt = 0; attempt < 3 && ens160 == nullptr; ++attempt)
         {
-            // Brief warm-up before talking to ENS160 after bus activity
-            vTaskDelay(pdMS_TO_TICKS(100));
-
-            auto i2cProbe = [](uint8_t addr) -> bool
+            for (auto *candidate : candidates)
             {
-                Wire.beginTransmission(addr);
-                return (Wire.endTransmission() == 0);
-            };
-
-            uint8_t ensAddr = 0x53; // ENS160_I2CADDR_1
-            if (!i2cProbe(ensAddr))
-            {
-                // Try alternate address used by some modules
-                if (i2cProbe(0x52))
+                Wire.beginTransmission(candidate->address);
+                if (Wire.endTransmission() == 0 && candidate->sensor.begin() &&
+                    candidate->sensor.setMode(ENS160_OPMODE_STD))
                 {
-                    ensAddr = 0x52; // ENS160_I2CADDR_2
+                    ens160 = candidate;
+                    break;
                 }
             }
+            if (ens160 == nullptr && attempt < 2)
+                vTaskDelay(pdMS_TO_TICKS(100));
+        }
 
-            bool ok = false;
-            for (int attempt = 0; attempt < 3 && !ok; ++attempt)
-            {
-                // Some library variants support begin(TwoWire&, uint8_t). Fall back to default begin() if not.
-                // We guard with a simple probe to avoid spamming the bus if no device is present.
-                if (i2cProbe(ensAddr))
-                {
-                    // Try to init; if your library lacks this overload, default begin() will be used by the linker.
-                    ok = ens160.begin();
-                }
-                if (!ok)
-                {
-                    vTaskDelay(pdMS_TO_TICKS(100));
-                }
-            }
-
-            if (ok)
-            {
-                if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE)
-                {
-                    Serial.print("✓ ENS160 air quality sensor initialized at 0x");
-                    Serial.println(ensAddr, HEX);
-                    xSemaphoreGive(serialMutex);
-                }
-                // Give sensor a moment, then set standard operating mode
-                ens160.setMode(ENS160_OPMODE_STD);
-                ens160Ready = true;
-            }
+        if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+        {
+            if (ens160 != nullptr)
+                Serial.printf("ENS160 air quality sensor initialized at address 0x%02X\n", static_cast<unsigned int>(ens160->address));
             else
-            {
-                if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE)
-                {
-                    Serial.println("✗ ENS160 initialization failed - using simulated data");
-                    xSemaphoreGive(serialMutex);
-                }
-                ens160Ready = false;
-            }
+                Serial.println("ENS160 initialization failed - using simulated data");
+            xSemaphoreGive(serialMutex);
         }
 
         xSemaphoreGive(i2cMutex);
@@ -1592,106 +1217,8 @@ void calibrateAltitude()
 
 void readEnvironmentalSensors()
 {
-    // Create local copy to minimize mutex lock time
-    TelemetryPacket localTelemetry;
-
-    // Read BME280 (temperature and pressure)
-    if (sensorsInitialized)
-    {
-        // Force a measurement for consistent timing
-        bme280.takeForcedMeasurement();
-
-        float temp = bme280.readTemperature();
-        float currentPressure = bme280.readPressure() / 100.0; // Convert Pa to hPa
-
-        localTelemetry.temperature = (int16_t)(temp * 100);
-        localTelemetry.pressureX10 = (uint16_t)(currentPressure * 10);
-
-        // Validate pressure reading
-        if (currentPressure > 800 && currentPressure < 1200)
-        {
-            // Add to pressure buffer for simple smoothing
-            pressureReadings[pressureIndex] = currentPressure;
-            pressureIndex = (pressureIndex + 1) % PRESSURE_BUFFER_SIZE;
-            if (pressureCount < PRESSURE_BUFFER_SIZE)
-                pressureCount++;
-
-            // Calculate simple moving average
-            float pressureSum = 0;
-            for (int i = 0; i < pressureCount; i++)
-            {
-                pressureSum += pressureReadings[i];
-            }
-            float smoothedPressure = pressureSum / pressureCount;
-
-            // Apply exponential smoothing for additional stability
-            exponentialPressure = (PRESSURE_SMOOTHING_ALPHA * smoothedPressure) +
-                                  ((1.0 - PRESSURE_SMOOTHING_ALPHA) * exponentialPressure);
-
-            // Calculate altitude using smoothed pressure only (temperature compensation removed to avoid drift)
-            float altitude;
-            if (altitudeCalibrated)
-            {
-                // Use calibrated reference for relative altitude
-                altitude = 44330.0 * (1.0 - pow(exponentialPressure / seaLevelPressure, 0.1903));
-            }
-            else
-            {
-                // Use standard sea level pressure
-                altitude = 44330.0 * (1.0 - pow(exponentialPressure / 1013.25, 0.1903));
-            }
-
-            // Apply altitude offset for zero-reference
-            altitude -= altitudeOffset;
-
-            // Debug output for pressure and altitude calculation (less frequent)
-            static unsigned long lastDebug = 0;
-            static int debugCounter = 0;
-            if (millis() - lastDebug > 5000) // Debug every 5 seconds
-            {
-                if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE)
-                {
-                    Serial.print("DEBUG - P: ");
-                    Serial.print(currentPressure, 2);
-                    Serial.print("/");
-                    Serial.print(exponentialPressure, 2);
-                    Serial.print(" hPa, Ref: ");
-                    Serial.print(seaLevelPressure, 2);
-                    Serial.print(" hPa, Alt: ");
-                    Serial.print(altitude, 2);
-                    Serial.print(" m, Temp: ");
-                    Serial.print(temp, 2);
-                    Serial.print("°C, YawBias: ");
-                    Serial.print(adaptiveGyroZBias, 3);
-                    Serial.print(", Stationary: ");
-                    Serial.println(isStationary ? "YES" : "NO");
-                    xSemaphoreGive(serialMutex);
-                }
-                lastDebug = millis();
-                debugCounter++;
-            }
-
-            // Simple range limiting
-            if (altitude < -500)
-                altitude = -500;
-            if (altitude > 5000)
-                altitude = 5000;
-
-            // Store altitude in centimeters for 2 decimal precision
-            localTelemetry.altitude = (int16_t)(altitude * 100); // Convert meters to centimeters
-        }
-        else
-        {
-            // Invalid pressure reading - keep current altitude and previous pressure
-            if (xSemaphoreTake(telemetryMutex, pdMS_TO_TICKS(10)) == pdTRUE)
-            {
-                localTelemetry.altitude = telemetryData.altitude;
-                localTelemetry.pressureX10 = telemetryData.pressureX10;
-                xSemaphoreGive(telemetryMutex);
-            }
-        }
-    }
-    else
+    TelemetryPacket localTelemetry{};
+    if (!sensorsInitialized)
     {
         // Fallback to simulated data
         static float temp = 25.0;
@@ -1707,13 +1234,12 @@ void readEnvironmentalSensors()
 
     // Read AHT21 (humidity and temperature)
     sensors_event_t humidity, temp;
-    if (aht.getEvent(&humidity, &temp))
+    if (ahtReady && aht.getEvent(&humidity, &temp) && isfinite(humidity.relative_humidity))
     {
-        localTelemetry.humidity = (uint8_t)humidity.relative_humidity;
-        // Use AHT21 temperature if BME280 failed
-        if (!sensorsInitialized)
+        localTelemetry.humidity = static_cast<uint8_t>(constrain(humidity.relative_humidity, 0.0f, 100.0f));
+        if (!sensorsInitialized && isfinite(temp.temperature))
         {
-            localTelemetry.temperature = (int16_t)(temp.temperature * 100);
+            localTelemetry.temperature = static_cast<int16_t>(temp.temperature * 100.0f);
         }
     }
     else
@@ -1778,12 +1304,24 @@ void readEnvironmentalSensors()
         uvIndex = 15; // Reasonable UV index maximum
     localTelemetry.uvIndex = (uint16_t)(uvIndex * 100);
 
-    // Read real air quality sensor (ENS160)
-    if (ens160Ready && ens160.available())
+    // Poll without waiting for the next sample so the IMU can reuse the I2C bus.
+    constexpr unsigned long maxAirQualityAgeMs = 3000;
+    static bool hasAirQualitySample = false;
+    static unsigned long lastAirQualitySample = 0;
+    if (ens160 != nullptr)
     {
-        ens160.measure();
-        uint16_t eco2 = ens160.geteCO2();
-        uint16_t tvoc = ens160.getTVOC();
+        Wire.beginTransmission(ens160->address);
+        if (Wire.endTransmission() == 0 && ens160->sensor.measure(false))
+        {
+            hasAirQualitySample = true;
+            lastAirQualitySample = millis();
+        }
+    }
+
+    if (hasAirQualitySample && millis() - lastAirQualitySample < maxAirQualityAgeMs)
+    {
+        const uint16_t eco2 = ens160->sensor.geteCO2();
+        const uint16_t tvoc = ens160->sensor.getTVOC();
 
         // Validate readings (ENS160 sometimes gives invalid values during warm-up)
         if (eco2 > 400 && eco2 < 5000) // Reasonable CO2 range
@@ -1816,16 +1354,22 @@ void readEnvironmentalSensors()
     if (!sensorsInitialized)
         localTelemetry.status |= 0x02; // Sensor warning
 
-    // Get GPS data from shared telemetry (GPS is updated in its own function)
+    // Publish slower readings while preserving the latest barometer and GPS data.
     if (xSemaphoreTake(telemetryMutex, pdMS_TO_TICKS(50)) == pdTRUE)
     {
-        // Copy high precision GPS values directly
-        localTelemetry.latitudeE7 = telemetryData.latitudeE7;
-        localTelemetry.longitudeE7 = telemetryData.longitudeE7;
-        localTelemetry.satellites = telemetryData.satellites;
-
-        // Update all telemetry data atomically
-        telemetryData = localTelemetry;
+        if (!sensorsInitialized)
+        {
+            telemetryData.temperature = localTelemetry.temperature;
+            telemetryData.pressureX10 = localTelemetry.pressureX10;
+            telemetryData.altitude = localTelemetry.altitude;
+        }
+        telemetryData.humidity = localTelemetry.humidity;
+        telemetryData.battery = localTelemetry.battery;
+        telemetryData.lux = localTelemetry.lux;
+        telemetryData.uvIndex = localTelemetry.uvIndex;
+        telemetryData.eCO2 = localTelemetry.eCO2;
+        telemetryData.TVOC = localTelemetry.TVOC;
+        telemetryData.status = localTelemetry.status;
         xSemaphoreGive(telemetryMutex);
     }
 }
@@ -1839,9 +1383,9 @@ void updateBaroAltitude()
     // Force a measurement for consistent timing
     if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(10)) == pdTRUE)
     {
-        bme280.takeForcedMeasurement();
-        float temp = bme280.readTemperature();
-        float currentPressure = bme280.readPressure() / 100.0; // Pa -> hPa
+        const bool measured = bme280.takeForcedMeasurement();
+        const float temp = measured ? bme280.readTemperature() : NAN;
+        const float currentPressure = measured ? bme280.readPressure() / 100.0f : NAN; // Pa -> hPa
         xSemaphoreGive(i2cMutex);
 
         if (currentPressure > 800 && currentPressure < 1200)
@@ -1884,9 +1428,12 @@ void updateBaroAltitude()
 
             if (xSemaphoreTake(telemetryMutex, pdMS_TO_TICKS(5)) == pdTRUE)
             {
-                telemetryData.temperature = (int16_t)(temp * 100);
-                telemetryData.pressureX10 = (uint16_t)(currentPressure * 10);
-                telemetryData.altitude = (int16_t)(altitude * 100); // meters -> cm
+                if (isfinite(temp))
+                    telemetryData.temperature = static_cast<int16_t>(temp * 100.0f);
+                telemetryData.pressureX10 = static_cast<uint16_t>(currentPressure * 10.0f);
+                telemetryData.altitude = static_cast<int16_t>(constrain(altitude * 100.0f,
+                                                                       static_cast<float>(INT16_MIN),
+                                                                       static_cast<float>(INT16_MAX)));
                 xSemaphoreGive(telemetryMutex);
             }
         }
@@ -1895,137 +1442,100 @@ void updateBaroAltitude()
 
 void updateGPS()
 {
-    // Read GPS data from Serial2
     while (Serial2.available() > 0)
-    {
-        if (gps.encode(Serial2.read()))
-        {
-            if (gps.location.isValid())
-            {
-                // Update GPS data in shared telemetry
-                if (xSemaphoreTake(telemetryMutex, pdMS_TO_TICKS(10)) == pdTRUE)
-                {
-                    telemetryData.latitudeE7 = (int32_t)(gps.location.lat() * 10000000.0);
-                    telemetryData.longitudeE7 = (int32_t)(gps.location.lng() * 10000000.0);
-                    telemetryData.satellites = gps.satellites.value();
-                    xSemaphoreGive(telemetryMutex);
-                }
+        gps.encode(Serial2.read());
 
-                // Capture GPS altitude (meters) when valid
-                if (gps.altitude.isValid())
-                {
-                    gpsAltitudeMeters = gps.altitude.meters();
-                }
-            }
-        }
-    }
+    // TinyGPSPlus retains valid fields after reception stops. Expire the last fix.
+    constexpr uint32_t maxGpsAgeMs = 3000;
+    const bool hasFix = gps.location.isValid() && gps.location.age() < maxGpsAgeMs;
+    const bool hasFreshSatellites = hasFix && gps.satellites.isValid() && gps.satellites.age() < maxGpsAgeMs;
+    const bool hasFreshAltitude = hasFix && gps.altitude.isValid() && gps.altitude.age() < maxGpsAgeMs;
 
-    // If no GPS fix, use default values
-    if (!gps.location.isValid())
+    const int32_t latitude = hasFix ? static_cast<int32_t>(gps.location.lat() * 10000000.0) : 0;
+    const int32_t longitude = hasFix ? static_cast<int32_t>(gps.location.lng() * 10000000.0) : 0;
+    const uint32_t satellites = hasFreshSatellites ? gps.satellites.value() : 0;
+    const float altitude = hasFreshAltitude ? static_cast<float>(gps.altitude.meters()) : NAN;
+
+    if (xSemaphoreTake(telemetryMutex, pdMS_TO_TICKS(10)) == pdTRUE)
     {
-        if (xSemaphoreTake(telemetryMutex, pdMS_TO_TICKS(10)) == pdTRUE)
-        {
-            telemetryData.latitudeE7 = 0;
-            telemetryData.longitudeE7 = 0;
-            telemetryData.satellites = 0;
-            xSemaphoreGive(telemetryMutex);
-        }
-        // Invalidate GPS altitude when fix lost
-        gpsAltitudeMeters = NAN;
+        telemetryData.latitudeE7 = latitude;
+        telemetryData.longitudeE7 = longitude;
+        telemetryData.satellites = static_cast<uint8_t>(min(satellites, static_cast<uint32_t>(UINT8_MAX)));
+        gpsAltitudeMeters = altitude;
+        xSemaphoreGive(telemetryMutex);
     }
 }
 
-void handleControlData()
+bool handleControlData()
 {
     uint8_t pipeNo = 0;
-    if (radio.available(&pipeNo))
+    if (!radio.available(&pipeNo))
+        return false;
+
+    const uint8_t length = radio.getDynamicPayloadSize();
+    if (length == 0)
+        return false; // RF24 flushes the receive FIFO for an invalid payload width.
+
+    if (length != sizeof(ControlPacket))
     {
-        uint8_t len = radio.getDynamicPayloadSize();
+        uint8_t discardedPayload[32];
+        radio.read(discardedPayload, length);
+        return true;
+    }
 
-        if (len == sizeof(ControlPacket))
+    ControlPacket localControl;
+    radio.read(&localControl, sizeof(localControl));
+    const unsigned long receivedAt = millis();
+    if (xSemaphoreTake(controlMutex, pdMS_TO_TICKS(5)) == pdTRUE)
+    {
+        receivedControl = localControl;
+        lastValidControl = receivedAt;
+        ++controlSequence;
+        xSemaphoreGive(controlMutex);
+    }
+
+    // Load telemetry for the next acknowledgment without holding the mutex during SPI writes.
+    if (xSemaphoreTake(telemetryMutex, pdMS_TO_TICKS(1)) == pdTRUE)
+    {
+        lastControlReceived = receivedAt;
+        ++packetsReceived;
+        const TelemetryPacket ackTelemetry = telemetryData;
+        xSemaphoreGive(telemetryMutex);
+        radio.writeAckPayload(pipeNo, &ackTelemetry, sizeof(ackTelemetry));
+    }
+
+    if (enableVerboseLogging)
+    {
+        static unsigned long lastPrintMs = 0;
+        if (receivedAt - lastPrintMs > 200 && xSemaphoreTake(serialMutex, 0) == pdTRUE)
         {
-            ControlPacket localControl;
-            radio.read(&localControl, sizeof(localControl));
-
-            // Update shared control data (for telemetry display)
-            if (xSemaphoreTake(telemetryMutex, pdMS_TO_TICKS(10)) == pdTRUE)
-            {
-                lastControlReceived = millis();
-                packetsReceived++;
-                xSemaphoreGive(telemetryMutex);
-            }
-
-            // Update control data for motor task (separate mutex for higher priority)
-            if (xSemaphoreTake(controlMutex, pdMS_TO_TICKS(5)) == pdTRUE)
-            {
-                receivedControl = localControl;
-                lastValidControl = millis(); // Update motor control timeout
-                xSemaphoreGive(controlMutex);
-            }
-
-            // Optional verbose debug (throttled) to avoid serial stalls affecting control latency
-            if (enableVerboseLogging)
-            {
-                static uint32_t lastPrintMs = 0;
-                if (millis() - lastPrintMs > 200) // 5 Hz logging max when enabled
-                {
-                    if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(20)) == pdTRUE)
-                    {
-                        Serial.print("Control #");
-                        Serial.print(packetsReceived);
-                        Serial.print(" T:");
-                        Serial.print(localControl.throttle);
-                        Serial.print(" R:");
-                        Serial.print(localControl.roll);
-                        Serial.print(" P:");
-                        Serial.print(localControl.pitch);
-                        Serial.print(" Y:");
-                        Serial.println(localControl.yaw);
-                        xSemaphoreGive(serialMutex);
-                    }
-                    lastPrintMs = millis();
-                }
-            }
-
-            // Load telemetry data as ACK payload for NEXT packet
-            // Build ACK payload quickly; if mutex contention, skip this cycle to keep input latency low
-            TelemetryPacket ackTelemetry;
-            if (xSemaphoreTake(telemetryMutex, pdMS_TO_TICKS(1)) == pdTRUE)
-            {
-                ackTelemetry = telemetryData;
-                xSemaphoreGive(telemetryMutex);
-                radio.writeAckPayload(pipeNo, &ackTelemetry, sizeof(ackTelemetry));
-            }
-        }
-        else
-        {
-            if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(50)) == pdTRUE)
-            {
-                Serial.print("Wrong packet size: ");
-                Serial.println(len);
-                xSemaphoreGive(serialMutex);
-            }
+            Serial.printf("Control #%lu T:%d R:%d P:%d Y:%d\n",
+                          static_cast<unsigned long>(packetsReceived), localControl.throttle,
+                          localControl.roll, localControl.pitch, localControl.yaw);
+            xSemaphoreGive(serialMutex);
+            lastPrintMs = receivedAt;
         }
     }
+    return true;
 }
 
 void printStatus()
 {
     unsigned long uptime = millis() / 1000;
     unsigned long lastControl;
-    int packets;
+    uint32_t packets;
     TelemetryPacket currentTelemetry;
 
     // Get shared data safely
-    if (xSemaphoreTake(telemetryMutex, pdMS_TO_TICKS(100)) == pdTRUE)
-    {
-        lastControl = lastControlReceived;
-        packets = packetsReceived;
-        currentTelemetry = telemetryData;
-        xSemaphoreGive(telemetryMutex);
-    }
+    if (xSemaphoreTake(telemetryMutex, pdMS_TO_TICKS(100)) != pdTRUE)
+        return;
 
-    bool controlActive = (millis() - lastControl) < 3000;
+    lastControl = lastControlReceived;
+    packets = packetsReceived;
+    currentTelemetry = telemetryData;
+    xSemaphoreGive(telemetryMutex);
+
+    const bool controlActive = packets != 0 && millis() - lastControl < CONTROL_TIMEOUT_MS;
 
     Serial.print("Drone status [FreeRTOS+PID] - Running ");
     Serial.print(uptime);
@@ -2123,38 +1633,43 @@ void printStatus()
 void motorTask(void *parameter)
 {
     TickType_t xLastWakeTime = xTaskGetTickCount();
-    const TickType_t motorFrequency = pdMS_TO_TICKS(5); // 200Hz motor update (5ms)
+    const TickType_t motorFrequency = pdMS_TO_TICKS(5); // 200 Hz motor update
+    ControlPacket localControl{};
+    unsigned long lastCommandTime = 0;
+    uint32_t lastCommandSequence = 0;
+    bool hasFreshControl = false;
 
     for (;;)
     {
-        // Check for control timeout (safety feature)
-        unsigned long currentTime = millis();
-        bool controlValid = (currentTime - lastValidControl) < CONTROL_TIMEOUT_MS;
-
-        if (!controlValid)
+        // Keep the previous verified snapshot if the writer holds the mutex.
+        if (xSemaphoreTake(controlMutex, pdMS_TO_TICKS(2)) == pdTRUE)
         {
-            // Safety: Stop all motors if no recent control
+            if (controlSequence != lastCommandSequence)
+            {
+                localControl = receivedControl;
+                lastCommandTime = lastValidControl;
+                lastCommandSequence = controlSequence;
+                hasFreshControl = true;
+            }
+            xSemaphoreGive(controlMutex);
+        }
+
+        hasFreshControl = hasFreshControl && millis() - lastCommandTime < CONTROL_TIMEOUT_MS;
+
+        if (!hasFreshControl)
+        {
+            // Clear the flight mode along with the motor outputs on link loss.
             for (int i = 0; i < 4; i++)
             {
                 motorSpeeds[i] = ESC_ARM_PULSE;
             }
-            if (motorsArmed && lastArmedState) // Only alert when going from armed to disarmed
-            {
-                statusAlert(4); // Disarmed alert (timeout)
-            }
             motorsArmed = false;
-            lastArmedState = motorsArmed;
+            stabilizedMode = false;
+            currentFlightMode = FLIGHT_MODE_DISARMED;
+            pidEnabled = false;
         }
         else
         {
-            // Snapshot control inputs quickly to avoid long controlMutex holds
-            ControlPacket localControl;
-            if (xSemaphoreTake(controlMutex, pdMS_TO_TICKS(2)) == pdTRUE)
-            {
-                localControl = receivedControl;
-                xSemaphoreGive(controlMutex);
-            }
-            // Process control inputs using snapshot
             calculateMotorSpeeds(localControl);
         }
 
@@ -2167,19 +1682,6 @@ void motorTask(void *parameter)
         // Wait for next cycle
         vTaskDelayUntil(&xLastWakeTime, motorFrequency);
     }
-}
-
-// Calculate Motor Speeds from Control Inputs with PID Integration
-void calculateMotorSpeeds()
-{
-    // Backward-compatible wrapper using current global control (kept for any legacy calls)
-    ControlPacket cp;
-    if (xSemaphoreTake(controlMutex, pdMS_TO_TICKS(2)) == pdTRUE)
-    {
-        cp = receivedControl;
-        xSemaphoreGive(controlMutex);
-    }
-    calculateMotorSpeeds(cp);
 }
 
 // Latency-optimized variant using a snapshot of control inputs
@@ -2195,7 +1697,6 @@ void calculateMotorSpeeds(const ControlPacket &receivedControl)
     if (armCmd && !prevArmCmd)
     {
         motorsArmed = true;
-        statusAlert(2); // Armed alert
         // Select initial mode based on toggle2
         if (modeToggle)
         {
@@ -2203,10 +1704,10 @@ void calculateMotorSpeeds(const ControlPacket &receivedControl)
             pidEnabled = true;
             stabilizedMode = true;
             // Reset PID integrators to avoid stale windup on entry
-            rollPID.reset();
-            pitchPID.reset();
-            yawPID.reset();
-            altitudePID.reset();
+            rollPID.reset(millis());
+            pitchPID.reset(millis());
+            yawPID.reset(millis());
+            altitudePID.reset(millis());
             if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(50)) == pdTRUE)
             {
                 Serial.println("🔓 MOTORS ARMED - STABILIZED MODE (PID ON)");
@@ -2236,9 +1737,9 @@ void calculateMotorSpeeds(const ControlPacket &receivedControl)
                 currentFlightMode = FLIGHT_MODE_STABILIZE;
                 pidEnabled = true;
                 stabilizedMode = true;
-                rollPID.reset();
-                pitchPID.reset();
-                yawPID.reset(); // altitude PID only when that mode engaged
+                rollPID.reset(millis());
+                pitchPID.reset(millis());
+                yawPID.reset(millis()); // altitude PID only when that mode engaged
                 if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(50)) == pdTRUE)
                 {
                     Serial.println("🛡️ FLIGHT MODE: STABILIZED (PID ON)");
@@ -2277,12 +1778,7 @@ void calculateMotorSpeeds(const ControlPacket &receivedControl)
         }
         imuData.yaw = 0.0f; // reset yaw accumulation
         lastYawReset = millis();
-        if (motorsArmed && lastArmedState) // Only alert when going from armed to disarmed
-        {
-            statusAlert(4); // Disarmed alert (manual)
-        }
         motorsArmed = false;
-        lastArmedState = motorsArmed;
         stabilizedMode = false;
         currentFlightMode = FLIGHT_MODE_DISARMED;
         pidEnabled = false;
@@ -2298,35 +1794,10 @@ void calculateMotorSpeeds(const ControlPacket &receivedControl)
         return;
     }
 
-    // Convert throttle input with full 2000μs range support and intelligent headroom management
-    // Virtual Throttle Mode: Remote sends -3000 to +3000 where:
-    // -3000 = 0% power (minimum/idle), +3000 = 100% power (maximum = 2000μs when no control applied)
-    // When control inputs are active, base throttle is intelligently reduced to maintain differential control
-
-    int throttleInput;
-    int baseThrottle;
-
-    if (receivedControl.throttle <= -3000)
-    {
-        // At or below minimum - motors idle
-        throttleInput = 0;
-        baseThrottle = ESC_ARM_PULSE;
-    }
-    else
-    {
-        if (currentFlightMode == FLIGHT_MODE_MANUAL)
-        {
-            // New scaled mixer handles saturation itself; give full 1000-2000 range directly
-            throttleInput = map(receivedControl.throttle, -3000, 3000, 0, (ESC_MAX_PULSE - ESC_ARM_PULSE));
-            baseThrottle = ESC_ARM_PULSE + constrain(throttleInput, 0, (ESC_MAX_PULSE - ESC_ARM_PULSE));
-        }
-        else
-        {
-            // Option B: No pre-reserved headroom. Use full 1000-2000 range like manual; mixer scales corrections.
-            throttleInput = map(receivedControl.throttle, -3000, 3000, 0, (ESC_MAX_PULSE - ESC_ARM_PULSE));
-            baseThrottle = ESC_ARM_PULSE + constrain(throttleInput, 0, (ESC_MAX_PULSE - ESC_ARM_PULSE));
-        }
-    }
+    // Both modes use the same base throttle. The mixer scales differential corrections.
+    constexpr int throttleSpan = ESC_MAX_PULSE - ESC_ARM_PULSE;
+    const long throttleOffset = map(receivedControl.throttle, -3000, 3000, 0, throttleSpan);
+    const int baseThrottle = ESC_ARM_PULSE + constrain(throttleOffset, 0, throttleSpan);
 
     // Get PID outputs (thread-safe)
     float rollCorrection = 0.0, pitchCorrection = 0.0, yawCorrection = 0.0, altitudeCorrection = 0.0;
@@ -2474,7 +1945,7 @@ void calculateMotorSpeeds(const ControlPacket &receivedControl)
             Serial.print(" [Armed:");
             Serial.print(motorsArmed ? "YES" : "NO");
             Serial.print("] T:");
-            Serial.print(throttleInput);
+            Serial.print(baseThrottle - ESC_ARM_PULSE);
 
             if (currentFlightMode >= FLIGHT_MODE_STABILIZE && imuData.dataValid)
             {
@@ -2545,25 +2016,25 @@ void initializeIMUAndPID()
 
     // Initialize PID controllers with advanced features
     rollPID.initialize(pidConfig.roll_kp, pidConfig.roll_ki, pidConfig.roll_kd,
-                       -PID_ROLL_PITCH_MAX, PID_ROLL_PITCH_MAX);
+                       -PID_ROLL_PITCH_MAX, PID_ROLL_PITCH_MAX, PID_ITERM_LEAK);
     rollPID.setDerivativeFilter(pidConfig.roll_filter);
     rollPID.setSetpointSmoothing(pidConfig.roll_smooth);
     rollPID.setIntegralLimits(0.2, 0.2); // 20% of output range for integral
 
     pitchPID.initialize(pidConfig.pitch_kp, pidConfig.pitch_ki, pidConfig.pitch_kd,
-                        -PID_ROLL_PITCH_MAX, PID_ROLL_PITCH_MAX);
+                        -PID_ROLL_PITCH_MAX, PID_ROLL_PITCH_MAX, PID_ITERM_LEAK);
     pitchPID.setDerivativeFilter(pidConfig.pitch_filter);
     pitchPID.setSetpointSmoothing(pidConfig.pitch_smooth);
     pitchPID.setIntegralLimits(0.2, 0.2); // 20% of output range for integral
 
     yawPID.initialize(pidConfig.yaw_kp, pidConfig.yaw_ki, pidConfig.yaw_kd,
-                      -PID_YAW_MAX, PID_YAW_MAX);
+                      -PID_YAW_MAX, PID_YAW_MAX, PID_ITERM_LEAK);
     yawPID.setDerivativeFilter(pidConfig.yaw_filter);
     yawPID.setSetpointSmoothing(pidConfig.yaw_smooth);
     yawPID.setIntegralLimits(0.15, 0.15); // 15% of output range for yaw integral
 
     altitudePID.initialize(pidConfig.alt_kp, pidConfig.alt_ki, pidConfig.alt_kd,
-                           -PID_ALTITUDE_MAX, PID_ALTITUDE_MAX);
+                           -PID_ALTITUDE_MAX, PID_ALTITUDE_MAX, PID_ITERM_LEAK);
     altitudePID.setDerivativeFilter(pidConfig.alt_filter);
     altitudePID.setSetpointSmoothing(pidConfig.alt_smooth);
     altitudePID.setIntegralLimits(0.3, 0.3); // 30% of output range for altitude integral    // Initialize IMU data structure
@@ -2591,12 +2062,12 @@ void initializeIMUAndPID()
     // Initialize inner rate PIDs if cascaded mode is enabled
     if (USE_CASCADED_ANGLE_RATE)
     {
-        rollRatePID.initialize(ROLL_RATE_KP, ROLL_RATE_KI, ROLL_RATE_KD, -PID_ROLL_PITCH_MAX, PID_ROLL_PITCH_MAX);
+        rollRatePID.initialize(ROLL_RATE_KP, ROLL_RATE_KI, ROLL_RATE_KD, -PID_ROLL_PITCH_MAX, PID_ROLL_PITCH_MAX, PID_ITERM_LEAK);
         rollRatePID.setDerivativeFilter(pidConfig.roll_filter);
         rollRatePID.setSetpointSmoothing(0.05);
         rollRatePID.setIntegralLimits(0.2, 0.2);
 
-        pitchRatePID.initialize(PITCH_RATE_KP, PITCH_RATE_KI, PITCH_RATE_KD, -PID_ROLL_PITCH_MAX, PID_ROLL_PITCH_MAX);
+        pitchRatePID.initialize(PITCH_RATE_KP, PITCH_RATE_KI, PITCH_RATE_KD, -PID_ROLL_PITCH_MAX, PID_ROLL_PITCH_MAX, PID_ITERM_LEAK);
         pitchRatePID.setDerivativeFilter(pidConfig.pitch_filter);
         pitchRatePID.setSetpointSmoothing(0.05);
         pitchRatePID.setIntegralLimits(0.2, 0.2);
@@ -2755,12 +2226,12 @@ void imuTask(void *parameter)
 // Call while holding pidMutex.
 static void resetPIDOutputs()
 {
-    rollPID.setEnabled(false);
-    pitchPID.setEnabled(false);
-    yawPID.setEnabled(false);
-    altitudePID.setEnabled(false);
-    rollRatePID.setEnabled(false);
-    pitchRatePID.setEnabled(false);
+    rollPID.disable();
+    pitchPID.disable();
+    yawPID.disable();
+    altitudePID.disable();
+    rollRatePID.disable();
+    pitchRatePID.disable();
     pidRollOutput = 0.0;
     pidPitchOutput = 0.0;
     pidYawOutput = 0.0;
@@ -2820,9 +2291,9 @@ void pidControlTask(void *parameter)
                             rollPID.input = imuData.roll;
                             pitchPID.input = imuData.pitch;
                             yawPID.input = imuData.yawRate;
-                            rollPID.setEnabled(true);
-                            pitchPID.setEnabled(true);
-                            yawPID.setEnabled(true);
+                            rollPID.enable(millis());
+                            pitchPID.enable(millis());
+                            yawPID.enable(millis());
 
                             const float throttleFraction = (receivedControl.throttle + 3000.0f) / 6000.0f;
                             const bool allowIntegral = throttleFraction > PID_THROTTLE_GATE;
@@ -2830,8 +2301,8 @@ void pidControlTask(void *parameter)
                             pitchPID.setIntegralEnabled(allowIntegral);
                             yawPID.setIntegralEnabled(allowIntegral);
 
-                            const double rollOutput = rollPID.compute();
-                            const double pitchOutput = pitchPID.compute();
+                            const double rollOutput = rollPID.compute(millis());
+                            const double pitchOutput = pitchPID.compute(millis());
                             if (USE_CASCADED_ANGLE_RATE)
                             {
                                 // The outer angle outputs are targets for the inner rate controllers.
@@ -2839,19 +2310,19 @@ void pidControlTask(void *parameter)
                                 pitchRatePID.setpoint = constrain(pitchOutput, -MAX_ROLL_PITCH_RATE, MAX_ROLL_PITCH_RATE);
                                 rollRatePID.input = imuData.rollRate;
                                 pitchRatePID.input = imuData.pitchRate;
-                                rollRatePID.setEnabled(true);
-                                pitchRatePID.setEnabled(true);
+                                rollRatePID.enable(millis());
+                                pitchRatePID.enable(millis());
                                 rollRatePID.setIntegralEnabled(allowIntegral);
                                 pitchRatePID.setIntegralEnabled(allowIntegral);
-                                pidRollOutput = rollRatePID.compute();
-                                pidPitchOutput = pitchRatePID.compute();
+                                pidRollOutput = rollRatePID.compute(millis());
+                                pidPitchOutput = pitchRatePID.compute(millis());
                             }
                             else
                             {
                                 pidRollOutput = rollOutput;
                                 pidPitchOutput = pitchOutput;
                             }
-                            pidYawOutput = yawPID.compute();
+                            pidYawOutput = yawPID.compute(millis());
                             // Yaw feed-forward term (setpoint in deg/s)
                             if (YAW_FEED_FORWARD_GAIN > 0.0f)
                             {
@@ -2868,7 +2339,7 @@ void pidControlTask(void *parameter)
                             {
                                 // Use pressure altitude for altitude hold
                                 altitudePID.input = getFilteredAltitude();
-                                altitudePID.setEnabled(true);
+                                altitudePID.enable(millis());
 
                                 // Limit altitude changes to reasonable climb rate
                                 float altitudeError = altitudePID.setpoint - altitudePID.input;
@@ -2883,11 +2354,11 @@ void pidControlTask(void *parameter)
                                         altitudePID.setpoint = altitudePID.input - maxAltitudeChange;
                                 }
 
-                                pidAltitudeOutput = altitudePID.compute();
+                                pidAltitudeOutput = altitudePID.compute(millis());
                             }
                             else
                             {
-                                altitudePID.setEnabled(false);
+                                altitudePID.disable();
                                 pidAltitudeOutput = 0.0;
                             }
                         }
@@ -3060,9 +2531,9 @@ void updateFlightMode()
                 pidEnabled = true;
 
                 // Reset PID integrators when enabling
-                rollPID.reset();
-                pitchPID.reset();
-                yawPID.reset();
+                rollPID.reset(millis());
+                pitchPID.reset(millis());
+                yawPID.reset(millis());
             }
             else if (currentFlightMode >= FLIGHT_MODE_STABILIZE)
             {
@@ -3084,7 +2555,7 @@ void updateFlightMode()
                 currentFlightMode = FLIGHT_MODE_ALTITUDE_HOLD;
                 targetAltitude = getFilteredAltitude(); // Set current altitude as target
                 altitudePID.setpoint = targetAltitude;
-                altitudePID.reset();
+                altitudePID.reset(millis());
             }
             else if (currentFlightMode == FLIGHT_MODE_ALTITUDE_HOLD)
             {
@@ -3140,14 +2611,15 @@ float getFilteredAltitude()
     // Prefer GPS altitude when available and reliable, else fall back to barometric
     float baroAltM = 0.0f;
     uint8_t sats = 0;
+    float gpsAlt = NAN;
     if (xSemaphoreTake(telemetryMutex, pdMS_TO_TICKS(5)) == pdTRUE)
     {
         baroAltM = telemetryData.altitude / 100.0f; // cm -> m
         sats = telemetryData.satellites;
+        gpsAlt = gpsAltitudeMeters;
         xSemaphoreGive(telemetryMutex);
     }
 
-    float gpsAlt = gpsAltitudeMeters;
     bool useGPS = (sats >= 4) && !isnan(gpsAlt) && fabs(gpsAlt) < 10000.0f;
     return useGPS ? gpsAlt : baroAltM;
 }

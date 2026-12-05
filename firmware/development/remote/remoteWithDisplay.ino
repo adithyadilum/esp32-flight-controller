@@ -22,6 +22,7 @@
  * Use stable_remote/remoteControllerStable.ino for production flights
  */
 
+#include <Arduino.h>
 #include <SPI.h>
 #include <RF24.h>
 #include <WiFi.h>
@@ -122,6 +123,9 @@ struct TelemetryPacket
     uint16_t TVOC;        // Total VOC in ppb from ENS160
 };
 
+static_assert(sizeof(ControlPacket) == 12, "Control packet layout must match the development drone");
+static_assert(sizeof(TelemetryPacket) == 28, "Telemetry packet layout must match the development drone");
+
 ControlPacket controlData;
 TelemetryPacket telemetryData;
 unsigned long lastControlSend = 0;
@@ -154,6 +158,15 @@ int failCount = 0;
 int telemetryCount = 0;
 int packetNumber = 1;
 bool displayAvailable = false; // Track if OLED display is working
+
+void readJoystickInputs();
+void sendControlData();
+void printTelemetryData();
+void printStatusReport();
+void initializeWiFi();
+void initializeFirebase();
+void uploadTelemetryToFirebase();
+void handleSafetyToggleSwitches();
 
 void scanI2CDevices()
 {
