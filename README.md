@@ -4,13 +4,7 @@
 
 [![Platform](https://img.shields.io/badge/platform-ESP32-blue.svg)](https://www.espressif.com/en/products/socs/esp32)
 [![Framework](https://img.shields.io/badge/framework-Arduino-green.svg)](https://www.arduino.cc/)
-[![License](htt- **🚁 [firmware/](firmware/)** - Stable and development firmware versions
-
-- **✅ [stable/drone/](firmware/stable/drone/)** - Production-ready drone firmware
-- **✅ [stable/remote/](firmware/stable/remote/)** - Production-ready remote firmware
-- **🔬 [development/drone/](firmware/development/drone/)** - PID integration development
-- **🔬 [development/remote/](firmware/development/remote/)** - Enhanced features developmentimg.shields.io/badge/license-MIT-brightgreen.svg)](LICENSE)
-  [![Status](https://img.shields.io/badge/status-Motor%20Control%20Operational-success.svg)](docs/PROJECT_PROGRESS.md)
+[![Status](https://img.shields.io/badge/status-Motor%20Control%20Operational-success.svg)](docs/PROJECT_PROGRESS.md)
 
 ## 📋 Table of Contents
 
@@ -26,11 +20,11 @@
 - [Contributing](#contributing)
 - [License](#license)
 
-## 🔍 Overview
+## Overview
 
 This project implements a sophisticated flight controller for a custom quadcopter using the ESP32 microcontroller. The system features advanced sensor fusion, RF remote control, comprehensive telemetry, and FreeRTOS-based multi-threading architecture for real-time flight control operations.
 
-## 📁 Project Structure
+## Project Structure
 
 ```
 esp32-flight-controller/
@@ -39,13 +33,12 @@ esp32-flight-controller/
 │   │   ├── 📁 drone/         # Stable drone firmware
 │   │   │   └── droneFreeRTOS.ino # ✅ Stable production firmware
 │   │   └── 📁 remote/        # Stable remote firmware
-│   │       ├── remoteControllerStable.ino  # ✅ Stable remote controller
-│   │       └── FastControlRemote.ino       # Alternative stable remote
+│   │       └── remoteWithDisplay.ino       # Stable remote controller
 │   └── 📁 development/       # Development firmware
 │       ├── 📁 drone/         # Development drone firmware
 │       │   └── droneFreeRTOS.ino # 🔬 Development version for PID integration
 │       └── 📁 remote/        # Development remote firmware
-│           ├── remoteControllerStable.ino  # 🔬 Development remote
+│           ├── remoteWithDisplay.ino       # Development remote
 │           └── FastControlRemote.ino       # Alternative development remote
 │
 ├── 📁 docs/                  # Project documentation
@@ -73,17 +66,17 @@ esp32-flight-controller/
 │
 ├── 📁 lib/                   # Project-specific libraries
 ├── 📁 include/               # Header files
-├── 📁 src/                   # Source files (main.cpp)
+├── 📁 src/                   # PlatformIO entry points
 └── platformio.ini            # Build configuration
 ```
 
-## ✨ Features
+## Features
 
 ### 🎮 RF Remote Control System
 
 - **Direct joystick control** with dual analog joysticks
 - **X-configuration motor mixing** with dynamic saturation scaling (no pre-reserved headroom)
-- **5Hz control transmission** for responsive real-time control
+- **50 Hz control transmission** from the display remote
 - **Toggle switch arming system** with flight mode switching (Stabilized/Manual)
 - **Flight mode control**: Stabilized mode with PID control and Manual mode for direct control
 - **ACK payload telemetry** for live sensor feedback
@@ -92,7 +85,7 @@ esp32-flight-controller/
 
 - **FreeRTOS multi-threading** with dedicated motor control task
 - **50Hz motor updates** for smooth ESC control
-- **Immediate ESC calibration** on power-up
+- **Minimum ESC pulse** on power-up for pre-calibrated ESCs
 - **Safety systems** including control timeout and arming protection
 - **Unified mixer algorithm**: Manual and PID modes both use full 1000–2000 µs throttle span; differential roll/pitch/yaw corrections are dynamically scaled only when they would saturate an ESC.
 - **No pre-reserved headroom**: Maximum lift always available; mixer computes per-cycle positive/negative scaling factors (s_pos / s_neg) to keep authority while preventing clipping.
@@ -115,7 +108,7 @@ esp32-flight-controller/
 - **Data logging** with Firebase integration
 - **Web-based control interface** for testing and configuration
 
-## �️ Flight Mode System
+## Flight Mode System
 
 The drone features a dual flight mode system for enhanced control flexibility:
 
@@ -147,7 +140,7 @@ The drone features a dual flight mode system for enhanced control flexibility:
 
 **📖 Complete Documentation:** See [FLIGHT_MODE_CONTROL.md](docs/FLIGHT_MODE_CONTROL.md) for detailed operation guide
 
-## �🔧 Hardware Specifications
+## Hardware Specifications
 
 ### 🎯 Main Controller
 
@@ -185,7 +178,7 @@ The drone features a dual flight mode system for enhanced control flexibility:
 | **LEDs**    | Navigation lights   | RGB status indicators             |
 | **Buzzer**  | Audio feedback      | Status and alert sounds           |
 
-## 📌 Pin Configuration
+## Pin Configuration
 
 ### 🎮 Remote Controller Pins
 
@@ -199,6 +192,8 @@ The drone features a dual flight mode system for enhanced control flexibility:
 | **Joystick 2 BTN**  | Digital   | GPIO 32  | Button input                    |
 | **Toggle Switch 1** | Digital   | GPIO 27  | ARM/DISARM control              |
 | **Toggle Switch 2** | Digital   | GPIO 14  | Flight mode (Stabilized/Manual) |
+| **RF Module**       | SPI       | GPIO 4, 5, 18, 23, 19 | CE, CSN, SCK, MOSI, MISO |
+| **OLED**            | I2C       | GPIO 21, 22 | SDA, SCL (0x3C or 0x3D) |
 
 ### 🚁 Drone Controller Pins
 
@@ -215,9 +210,9 @@ The drone features a dual flight mode system for enhanced control flexibility:
 
 | Interface           | Component | GPIO Pins                                  | Configuration                            |
 | ------------------- | --------- | ------------------------------------------ | ---------------------------------------- |
-| **SPI (NRF24L01+)** | RF Module | CE: 4, CSN: 5, SCK: 18, MOSI: 23, MISO: 19 | Channel 76 (WiFi interference avoidance) |
+| **SPI (NRF24L01+)** | RF Module | CE: 4, CSN: 5, SCK: 18, MOSI: 23, MISO: 19 | Channel 110 |
 | **I2C Bus**         | Sensors   | SDA: 21, SCL: 22                           | Shared bus with pull-up resistors        |
-| **UART**            | GPS       | RX: 16                                     | GPS data reception                       |
+| **UART**            | GPS       | RX: 16, TX: 17                             | GPS serial interface                    |
 
 #### Sensor Connections
 
@@ -228,6 +223,8 @@ The drone features a dual flight mode system for enhanced control flexibility:
 
 #### Status Indicators
 
+These outputs are configured in the development FreeRTOS drone sketch.
+
 | LED Position    | Color | GPIO Pin | Function         |
 | --------------- | ----- | -------- | ---------------- |
 | **Front Right** | Green | GPIO 32  | Navigation light |
@@ -237,16 +234,14 @@ The drone features a dual flight mode system for enhanced control flexibility:
 | **Back Center** | White | GPIO 15  | Status indicator |
 | **Buzzer**      | Audio | GPIO 26  | Alert sounds     |
 
-## 📡 Communication Protocols
+## Communication Protocols
 
 ### 📻 NRF24L01+ RF Communication
 
-- **Frequency**: 2.4GHz, Channel 76 (WiFi interference avoidance)
-- **Data Rate**: 250KBPS for maximum range
-- **Power Level**: RF24_PA_HIGH for extended range
-- **Control Rate**: 5Hz transmission (200ms intervals)
-- **Protocol**: ACK payload for bidirectional communication
-- **Range**: Extended range with PA+LNA amplifier
+- **RF24 channel** 110 on the matched drone and display remote
+- **Data rate** 1 Mbps at `RF24_PA_HIGH`, with 16-bit CRC
+- **Control interval** 20 ms on the display remote
+- **Stable packet sizes** 12 bytes for control and 24 bytes for ACK telemetry. Use the stable drone with the stable display remote.
 
 ### 🔄 I2C Sensor Bus
 
@@ -289,7 +284,7 @@ float batteryVoltage = vOut * 5.0;         // Scale back to actual voltage
 - **3.3V Rail**: ESP32 and sensor power with dedicated filtering
 - **NRF24L01**: Dedicated filtered 3.3V supply (not from ESP32)
 
-## � Status Indication System
+## Development Status Indicators
 
 ### Navigation Lights
 
@@ -314,16 +309,18 @@ float batteryVoltage = vOut * 5.0;         // Scale back to actual voltage
 - **Boot Sequence**: Confirmation sounds during initialization
 - **Error Alerts**: Audio warnings for system issues
 
-## 🏗️ System Architecture
+## System Architecture
 
 ### FreeRTOS Task Structure
 
 | Task                 | Core   | Priority | Frequency | Purpose                       |
 | -------------------- | ------ | -------- | --------- | ----------------------------- |
 | **Motor Control**    | Core 1 | 4 (High) | 50Hz      | ESC PWM updates               |
-| **RF Communication** | Core 0 | 3        | 5Hz       | Remote control data           |
-| **Sensor Reading**   | Core 0 | 2        | 10Hz      | IMU and environmental sensors |
-| **Status Updates**   | Core 0 | 1        | 1Hz       | LED and buzzer control        |
+| **RF Communication** | Core 1 | 3        | 2 ms polling interval | Remote control data |
+| **Sensor Reading**   | Core 0 | 2        | 50 ms wake interval | Barometer, GPS, and environmental sensors |
+| **IMU**              | Core 0 | 5        | 100 Hz    | Attitude estimation           |
+| **PID Control**      | Core 1 | 4        | 50 Hz     | Stabilization corrections     |
+| **Status Updates**   | Core 0 | 1        | Every 10 s | Serial status output          |
 
 ### Flight Control Logic
 
@@ -362,13 +359,12 @@ float batteryVoltage = vOut * 5.0;         // Scale back to actual voltage
 - **Position Hold**: GPS-based position stabilization
 - **Auto-Level**: Automatic return to level flight
 
-## 🛠️ Installation
+## Installation
 
 ### Prerequisites
 
-- **PlatformIO** or **Arduino IDE**
-- **ESP32 Board Package**
-- Required libraries (see `platformio.ini`)
+- PlatformIO Core, the PlatformIO IDE extension, or Arduino IDE 2
+- ESP32 Dev Module (`esp32dev`)
 
 ### Hardware Setup
 
@@ -377,31 +373,39 @@ float batteryVoltage = vOut * 5.0;         // Scale back to actual voltage
 3. **Antenna mounting** for NRF24L01+ module
 4. **Propeller installation** with correct rotation direction
 
-### Software Installation
+### Build and Upload with PlatformIO
+
+Run these commands from the repository root. PlatformIO installs the ESP32 platform and each target's libraries from `platformio.ini`.
 
 ```bash
-# Clone the repository
-git clone https://github.com/yourusername/esp32-flight-controller.git
+# Build both stable targets.
+pio run
 
-# Navigate to project directory
-cd esp32-flight-controller
-
-# For stable drone firmware (production use)
-cd firmware/stable/drone
-# Upload droneFreeRTOS.ino using PlatformIO or Arduino IDE
-
-# For stable remote controller firmware (production use)
-cd ../remote
-# Upload remoteControllerStable.ino using PlatformIO or Arduino IDE
-
-# For development versions (experimental features)
-cd ../../development/drone
-# Upload development firmware for PID integration work
-
-# Return to project root for PlatformIO builds
-cd ../../
-pio run --target upload
+# Upload the matching target to each ESP32 separately.
+pio run -e stable_drone -t upload
+pio run -e stable_remote -t upload
 ```
+
+### Copy and Upload with Arduino IDE
+
+1. In **File → Preferences**, add `https://espressif.github.io/arduino-esp32/package_esp32_index.json` to **Additional Boards Manager URLs**. In **Boards Manager**, install version **2.0.17** of **esp32 by Espressif Systems**. [Espressif installation guide](https://docs.espressif.com/projects/arduino-esp32/en/latest/installing.html)
+2. In **Library Manager**, install the libraries for the sketch you want to upload. Use the versions in `platformio.ini` and accept the prompt to install dependencies.
+
+   | Sketch | Libraries |
+   | --- | --- |
+   | Both | RF24 |
+   | Drone | Adafruit MPU6050, Adafruit BME280 Library, Adafruit AHTX0, Adafruit Unified Sensor, BH1750, TinyGPSPlus, ENS160 - Adafruit Fork, ESP32Servo |
+   | Remote | Adafruit GFX Library, Adafruit SSD1306, Firebase Arduino Client Library for ESP8266 and ESP32 (for cloud logging) |
+
+3. Open **File → New Sketch** and replace the starter code with the entire contents of `firmware/stable/drone/droneFreeRTOS.ino` for the drone or `firmware/stable/remote/remoteWithDisplay.ino` for the remote. Save them as separate sketches named `droneFreeRTOS` and `remoteWithDisplay`. Arduino IDE creates a folder matching each sketch name. Add the local settings header before verifying if you want [Firebase logging](#optional-firebase-logging).
+4. Connect the corresponding ESP32 over USB. Select **ESP32 Dev Module** under **Tools → Board** and its serial port under **Tools → Port**. Click **Verify**, then **Upload**. Repeat with the other sketch and board.
+5. Open **Serial Monitor** at **115200 baud** to check startup output.
+
+The development sketches are listed in the [firmware directory](firmware/README.md). The [web dashboard instructions](tools/README.md) cover its separate build and upload steps.
+
+### Optional Firebase Logging
+
+Copy `include/remote_secrets.example.h` to `include/remote_secrets.h` and fill in your Wi-Fi SSID and password, Firebase Realtime Database URL, and Firebase legacy token. For Arduino IDE, put `remote_secrets.h` beside the `.ino` instead. Git ignores this local settings file. With the settings blank, the stable remote still provides RF control, OLED updates, and serial output.
 
 ### Quick Start Guide
 
@@ -410,11 +414,13 @@ pio run --target upload
 3. **Development Firmware** - Use `firmware/development/*` for PID implementation and testing
 4. **Component Testing** - Use examples in `examples/` for individual component verification
 5. **System Integration** - Test complete system using tools in `tools/` directory
-6. **Documentation** - Refer to `docs/` for detailed progress and technical information## 🚀 Usage
+6. **Documentation** - Refer to `docs/` for detailed progress and technical information
+
+## Usage
 
 ### Initial Setup
 
-1. **Power on** the system - ESCs will auto-calibrate
+1. **Power on** the system with the ESCs already calibrated.
 2. **Connect remote** - Verify RF communication link
 3. **Arm system** - Use toggle switch SW1
 4. **Test controls** - Verify joystick response
@@ -462,15 +468,17 @@ For detailed progress tracking, see [docs/PROJECT_PROGRESS.md](docs/PROJECT_PROG
 ## 🗂️ Directory Navigation
 
 - **🚁 [firmware/](firmware/)** - Stable and development firmware versions
-  - **✅ [stable_drone/](firmware/stable_drone/)** - Production-ready drone firmware
-  - **✅ [stable_remote/](firmware/stable_remote/)** - Production-ready remote firmware
-  - **🔬 [development_drone/](firmware/development_drone/)** - PID integration development
-  - **🔬 [development_remote/](firmware/development_remote/)** - Enhanced features development
+  - **✅ [stable/drone/](firmware/stable/drone/)** - Stable drone firmware
+  - **✅ [stable/remote/](firmware/stable/remote/)** - Stable remote firmware
+  - **🔬 [development/drone/](firmware/development/drone/)** - PID integration development
+  - **🔬 [development/remote/](firmware/development/remote/)** - Enhanced features development
 - **📚 [docs/](docs/)** - Complete project documentation and progress tracking
 - **🔬 [examples/](examples/)** - Sensor tests and component verification programs
 - **🛠️ [tools/](tools/)** - Development utilities and web dashboard
 - **🔌 [hardware/](hardware/)** - Hardware specifications and diagrams (planned)
-- **📦 [archive/](archive/)** - Legacy versions and deprecated implementations## 🤝 Contributing
+- **📦 [archive/](archive/)** - Legacy versions and deprecated implementations
+
+## Contributing
 
 Contributions are welcome! Please read our contributing guidelines and submit pull requests for any improvements.
 
@@ -481,9 +489,9 @@ Contributions are welcome! Please read our contributing guidelines and submit pu
 - Update documentation for new features
 - Maintain backward compatibility when possible
 
-## 📄 License
+## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License.
 
 ## 🙏 Acknowledgments
 

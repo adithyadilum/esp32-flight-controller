@@ -27,17 +27,14 @@ This directory contains the firmware files for the ESP32 flight controller syste
 
 **Production remote controller firmware:**
 
-- `remoteControllerStable.ino` - **✅ STABLE PRODUCTION REMOTE v4.0**
+- `remoteWithDisplay.ino` - **✅ STABLE PRODUCTION REMOTE v4.0**
   - **NEW:** Virtual throttle system with safety controls (0-3000 range)
-  - **NEW:** Toggle switch arming system (SW1=ARM, SW2=EMERGENCY_STOP)
+  - Toggle switches for arming (SW1) and flight mode selection (SW2)
   - Dual joystick support with ±3000 precision control range
-  - 5Hz RF24 control transmission with real-time telemetry feedback
+  - 50 Hz RF24 control transmission with live telemetry feedback
   - Firebase cloud data logging integration
   - Enhanced safety systems and control timeout protection
   - **Status:** ✅ Fully operational (Promoted from development Aug 7, 2025)
-- `FastControlRemote.ino` - **✅ STABLE ALTERNATIVE REMOTE**
-  - Alternative control interface with simplified operation
-  - **Status:** ✅ Updated with latest improvements
 
 ### 🔬 **Development** (Active Development)
 
@@ -54,14 +51,15 @@ This directory contains the firmware files for the ESP32 flight controller syste
 
 **Development remote controller firmware:**
 
-- `remoteControllerStable.ino` - **🔬 DEVELOPMENT VERSION**
+- `remoteWithDisplay.ino` - **🔬 DEVELOPMENT VERSION**
   - Working copy of stable firmware for enhanced control features
   - **Next Phase:** Advanced control modes and real-time PID parameter tuning
   - **Status:** Ready for control refinement and feature enhancement
+- `FastControlRemote.ino` - Experimental remote with a legacy radio and control configuration
 
 ### 🗃️ **Legacy** (Archived Versions)
 
-#### `/legacy/drone/` & `/legacy/remote/`
+#### [Legacy drone and remote sketches](../archive/legacy/)
 
 **Pre-August 7, 2025 stable firmware versions:**
 
@@ -72,21 +70,21 @@ This directory contains the firmware files for the ESP32 flight controller syste
 **Status:** 🗃️ Archived - Superseded by working motor control implementations
 **Note:** These versions had non-functional motor control and compilation issues
 
-- `FastControlRemote.ino` - Alternative development remote
-
 ## 🚀 Getting Started
 
 ### For Production Use (Stable)
 
-1. **For Drone**: Upload `stable/drone/droneFreeRTOS.ino` to the ESP32 flight controller
-2. **For Remote**: Upload `stable/remote/remoteControllerStable.ino` to the ESP32 remote controller
-3. **Configure**: Ensure matching RF24 channel settings (Channel 76)
+1. From the repository root, run `pio run -e stable_drone -t upload` for the ESP32 flight controller.
+2. Run `pio run -e stable_remote -t upload` for the ESP32 remote controller.
+3. Pair the stable drone and stable remote. Both use RF24 channel 110 at 1 Mbps.
 4. **Test**: Verify communication and control response before flight
+
+For Arduino IDE, follow the [copy and upload steps](../README.md#copy-and-upload-with-arduino-ide).
 
 ### For Development (Experimental)
 
 1. **For Drone Development**: Upload `development/drone/droneFreeRTOS.ino` for PID implementation
-2. **For Remote Development**: Upload `development/remote/remoteControllerStable.ino` for feature testing
+2. **For Remote Development**: Upload `development/remote/remoteWithDisplay.ino` for feature testing
 3. **Backup**: Always keep stable versions as backup
 4. **Test Thoroughly**: Extensive testing required before flight operations
 
